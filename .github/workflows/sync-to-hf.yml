@@ -65,13 +65,21 @@ jobs:
           # Check if hf/main ref exists to determine the correct syntax
           if git rev-parse hf/main >/dev/null 2>&1; then
             # hf/main exists - use explicit ref syntax to ensure remote hasn't changed
-            PUSH_CMD="git push hf main --force-with-lease=main:hf/main"
+            if git push hf main --force-with-lease=main:hf/main 2>&1 | tee push_output.log; then
+              PUSH_SUCCESS=true
+            else
+              PUSH_SUCCESS=false
+            fi
           else
             # hf/main doesn't exist (first push) - use simple syntax
-            PUSH_CMD="git push hf main --force-with-lease"
+            if git push hf main --force-with-lease 2>&1 | tee push_output.log; then
+              PUSH_SUCCESS=true
+            else
+              PUSH_SUCCESS=false
+            fi
           fi
           
-          if $PUSH_CMD 2>&1 | tee push_output.log; then
+          if [ "$PUSH_SUCCESS" = "true" ]; then
             echo "✓ Successfully pushed to Hugging Face"
           else
             echo "::error::Failed to push to Hugging Face"

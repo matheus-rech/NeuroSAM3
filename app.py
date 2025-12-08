@@ -11,6 +11,7 @@ import json
 import time
 from datetime import datetime
 import gradio as gr
+import spaces
 import torch
 import pydicom
 import numpy as np
@@ -93,6 +94,7 @@ else:
             model = None
             processor = None
 
+@spaces.GPU
 def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5):
     """
     Run SAM 3 inference - matching official implementation from akhaliq/sam3.
