@@ -9,6 +9,8 @@ on:
 jobs:
   sync-to-hf:
     runs-on: ubuntu-latest
+    env:
+      HF_SPACE_URL: https://huggingface.co/spaces/mmrech/NeuroSAM3
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -36,8 +38,8 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           # Add remote with authentication
-          git remote add hf https://oauth2:${HF_TOKEN}@huggingface.co/spaces/mmrech/NeuroSAM3 || true
-          git remote set-url hf https://oauth2:${HF_TOKEN}@huggingface.co/spaces/mmrech/NeuroSAM3
+          git remote add hf https://oauth2:${HF_TOKEN}@${HF_SPACE_URL#https://} || true
+          git remote set-url hf https://oauth2:${HF_TOKEN}@${HF_SPACE_URL#https://}
           
           # Fetch from HF to check current state (ignore errors if repo doesn't exist yet)
           echo "Fetching from Hugging Face..."
@@ -58,21 +60,21 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           echo "Pushing to Hugging Face..."
-          # Use --force to handle diverged histories and avoid "cannot lock ref" errors
-          if git push hf main --force 2>&1 | tee push_output.log; then
+          # Use --force-with-lease for safer force push that checks remote hasn't changed
+          if git push hf main --force-with-lease 2>&1 | tee push_output.log; then
             echo "✓ Successfully pushed to Hugging Face"
           else
             echo "::error::Failed to push to Hugging Face"
             
             # Check for common error patterns
-            if grep -q "Permission denied\|Authentication failed\|403" push_output.log 2>/dev/null; then
+            if grep -q "Permission denied" push_output.log 2>/dev/null || grep -q "Authentication failed" push_output.log 2>/dev/null || grep -q "403" push_output.log 2>/dev/null; then
               echo "::error::Authentication/Permission error detected"
               echo "::error::Please ensure HF_TOKEN has WRITE permissions"
               echo "::error::Create a token with write access at: https://huggingface.co/settings/tokens"
               echo "::error::The token must have 'Write access to repos' permission"
             elif grep -q "cannot lock ref" push_output.log 2>/dev/null; then
               echo "::error::Reference locking error - this can happen when branches diverge"
-              echo "::error::The workflow uses --force to handle this, but authentication may have failed"
+              echo "::error::The workflow uses --force-with-lease to handle this, but authentication may have failed"
             fi
             
             exit 1
