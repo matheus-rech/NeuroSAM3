@@ -5,11 +5,14 @@ A Gradio app for segmenting medical images (CT/MRI) using SAM 3
 
 import os
 import tempfile
+import zipfile
+import io
+from datetime import datetime
 import gradio as gr
 import torch
 import pydicom
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageEnhance
 from transformers import AutoImageProcessor, AutoModel
 import matplotlib.pyplot as plt
 
@@ -385,6 +388,336 @@ def process_medical_image(image_file, prompt_text, modality, window_type, return
         traceback.print_exc()
         return None
 
+def process_medical_image_enhanced(image_file, prompt_text, modality, window_type, 
+                                   brightness=1.0, contrast=1.0, colormap='spring', 
+                                   transparency=0.5, return_mask=False):
+    """Enhanced version of process_medical_image with image adjustments and visualization options.
+    
+    Args:
+        image_file: Path to image file
+        prompt_text: Text prompt for segmentation
+        modality: CT or MRI
+        window_type: Windowing strategy
+        brightness: Brightness multiplier (0.5-2.0)
+        contrast: Contrast multiplier (0.5-2.0)
+        colormap: Matplotlib colormap name
+        transparency: Mask overlay transparency (0.0-1.0)
+        return_mask: If True, also return the binary mask array
+    
+    Returns:
+        Path to output image, and optionally the mask array
+    """
+    if model is None or processor is None:
+        print("❌ Error: Model not loaded.")
+        return None
+    
+    if image_file is None:
+        return None
+    
+    if not prompt_text or not prompt_text.strip():
+        prompt_text = "brain"
+    
+    try:
+        file_path = image_file if isinstance(image_file, str) else str(image_file)
+        
+        if not os.path.exists(file_path):
+            print(f"❌ Error: File not found at {file_path}")
+            return None
+        
+        # Detect file type
+        file_ext = os.path.splitext(file_path)[1].lower()
+        is_dicom = file_ext == '.dcm'
+        
+        if is_dicom:
+            # Process DICOM file
+            ds = pydicom.dcmread(file_path)
+            
+            if not hasattr(ds, 'pixel_array'):
+                print("❌ Error: DICOM file does not contain pixel data.")
+                return None
+            
+            raw = ds.pixel_array.astype(np.float32)
+            slope = getattr(ds, 'RescaleSlope', 1)
+            intercept = getattr(ds, 'RescaleIntercept', 0)
+            img_hu = raw * slope + intercept
+
+            # Apply Windowing
+            if modality == "CT":
+                if window_type == "Brain (Grey Matter)":
+                    level, width = 40, 80
+                elif window_type == "Bone (Skull)":
+                    level, width = 500, 2000
+                else:
+                    level, width = 40, 400
+                img_min = level - (width / 2)
+                img_max = level + (width / 2)
+            else:  # MRI
+                img_min = np.percentile(img_hu, 1)
+                img_max = np.percentile(img_hu, 99)
+
+            img_range = img_max - img_min
+            if img_range <= 0:
+                img_min = np.min(img_hu)
+                img_max = np.max(img_hu)
+                img_range = img_max - img_min
+                if img_range <= 0:
+                    return None
+
+            img_windowed = (img_hu - img_min) / img_range
+            img_windowed = np.clip(img_windowed, 0, 1)
+            
+            img_uint8 = (img_windowed * 255).astype(np.uint8)
+            
+            if len(img_uint8.shape) == 2:
+                pil_image = Image.fromarray(img_uint8).convert('RGB')
+            else:
+                pil_image = Image.fromarray(img_uint8)
+        else:
+            # Process standard image file (PNG, JPG, etc.)
+            pil_image = Image.open(file_path)
+            
+            # Convert to RGB if needed
+            if pil_image.mode != 'RGB':
+                pil_image = pil_image.convert('RGB')
+            
+            # Convert to numpy for normalization
+            img_array = np.array(pil_image)
+            
+            # Handle grayscale images
+            if len(img_array.shape) == 2:
+                img_array = np.stack([img_array] * 3, axis=-1)
+            
+            # Normalize image (percentile-based for MRI-like processing)
+            img_float = img_array.astype(np.float32)
+            if modality == "CT":
+                # For CT-like processing, use windowing
+                if window_type == "Brain (Grey Matter)":
+                    level, width = 40, 80
+                elif window_type == "Bone (Skull)":
+                    level, width = 500, 2000
+                else:
+                    level, width = 40, 400
+                img_min = level - (width / 2)
+                img_max = level + (width / 2)
+            else:  # MRI - use percentile normalization
+                img_min = np.percentile(img_float, 1)
+                img_max = np.percentile(img_float, 99)
+            
+            img_range = img_max - img_min
+            if img_range <= 0:
+                img_min = np.min(img_float)
+                img_max = np.max(img_float)
+                img_range = img_max - img_min
+                if img_range <= 0:
+                    return None
+            
+            img_normalized = (img_float - img_min) / img_range
+            img_normalized = np.clip(img_normalized, 0, 1)
+            img_uint8 = (img_normalized * 255).astype(np.uint8)
+            
+            pil_image = Image.fromarray(img_uint8.astype(np.uint8))
+        
+        # Apply brightness and contrast adjustments
+        enhancer = ImageEnhance.Brightness(pil_image)
+        pil_image = enhancer.enhance(brightness)
+        enhancer = ImageEnhance.Contrast(pil_image)
+        pil_image = enhancer.enhance(contrast)
+
+        # Run SAM 3 Inference
+        try:
+            # Prepare inputs
+            inputs = processor(images=pil_image, text=prompt_text, return_tensors="pt")
+            # Move inputs to device
+            inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
+            
+            with torch.no_grad():
+                outputs = model(**inputs)
+            
+            # Extract masks from outputs - handle different output formats
+            masks = None
+            if hasattr(outputs, 'pred_masks'):
+                masks = outputs.pred_masks
+            elif isinstance(outputs, dict):
+                # Try common mask keys
+                masks = outputs.get('pred_masks') or outputs.get('masks') or outputs.get('segmentation_masks')
+                if masks is None and len(outputs) > 0:
+                    # Get first tensor value if no standard key found
+                    first_value = list(outputs.values())[0]
+                    if isinstance(first_value, torch.Tensor) and len(first_value.shape) >= 2:
+                        masks = first_value
+            elif isinstance(outputs, (list, tuple)) and len(outputs) > 0:
+                masks = outputs[0]
+            else:
+                masks = outputs
+            
+            # Convert to numpy and process
+            if masks is not None:
+                if isinstance(masks, torch.Tensor):
+                    masks = masks.cpu().numpy()
+                
+                # Handle batch dimension if present
+                if len(masks.shape) == 4:  # [batch, num_masks, H, W]
+                    masks = masks[0]  # Take first batch
+                elif len(masks.shape) == 3:  # [num_masks, H, W] or [H, W, channels]
+                    if masks.shape[0] < masks.shape[-1]:  # Likely [num_masks, H, W]
+                        masks = masks  # Keep as is
+                    else:  # Likely [H, W, channels]
+                        masks = masks[..., 0] if masks.shape[-1] == 1 else masks
+                
+                # Ensure boolean mask - threshold if needed
+                if masks.dtype != bool:
+                    if len(masks.shape) == 3:  # Multiple masks
+                        masks = masks > 0.5
+                        # Combine all masks into one
+                        masks = np.any(masks, axis=0)
+                    else:  # Single mask
+                        masks = masks > 0.5
+                
+                results = {'masks': masks}
+            else:
+                print("⚠️ Warning: No masks found in model output")
+                results = {'masks': None}
+                
+        except Exception as e:
+            print(f"❌ Error during model inference: {e}")
+            import traceback
+            traceback.print_exc()
+            return None
+        
+        # Draw Masks on Image with enhanced visualization
+        plt.figure(figsize=(10, 10))
+        plt.imshow(pil_image)
+        
+        final_mask = None
+        if 'masks' in results and results['masks'] is not None:
+            masks = results['masks']
+            # Handle different mask formats
+            if isinstance(masks, np.ndarray):
+                if len(masks.shape) == 3:  # Multiple masks [num_masks, H, W]
+                    final_mask = np.any(masks, axis=0)
+                elif len(masks.shape) == 2:  # Single mask [H, W]
+                    final_mask = masks
+                else:
+                    print(f"⚠️ Warning: Unexpected mask shape: {masks.shape}")
+                    final_mask = None
+                
+                if final_mask is not None:
+                    plt.imshow(final_mask, alpha=transparency, cmap=colormap)
+                else:
+                    print("⚠️ Warning: Could not process mask format.")
+            else:
+                print(f"⚠️ Warning: Masks is not a numpy array: {type(masks)}")
+        else:
+            print("⚠️ Warning: No masks in results.")
+        
+        plt.axis('off')
+        plt.title(f"Segmentation: {prompt_text}", fontsize=12, pad=10)
+        
+        output_file = tempfile.NamedTemporaryFile(delete=False, suffix='.png')
+        output_path = output_file.name
+        output_file.close()
+        
+        plt.savefig(output_path, bbox_inches='tight', pad_inches=0, dpi=100)
+        plt.close()
+        
+        if return_mask:
+            return output_path, final_mask
+        return output_path
+        
+    except pydicom.errors.InvalidDicomError as e:
+        print(f"❌ Error: Invalid DICOM file format. {e}")
+        return None
+    except Exception as e:
+        print(f"❌ Error processing image: {e}")
+        import traceback
+        traceback.print_exc()
+        return None
+
+def process_with_progress(image_file, prompt_text, modality, window_type, 
+                          brightness=1.0, contrast=1.0, colormap='spring', 
+                          transparency=0.5, progress=gr.Progress()):
+    """Process with progress indicator."""
+    if model is None or processor is None:
+        return None, "❌ Error: Model not loaded.", ""
+    
+    if image_file is None:
+        return None, "⚠️ Please upload a medical image file.", ""
+    
+    progress(0, desc="Starting...")
+    progress(0.1, desc="Reading image...")
+    
+    result = process_medical_image_enhanced(
+        image_file, prompt_text, modality, window_type,
+        brightness, contrast, colormap, transparency
+    )
+    
+    progress(0.8, desc="Processing segmentation...")
+    
+    if result is None:
+        progress(1.0, desc="Failed!")
+        return None, "❌ Processing failed. Check console for error details.", ""
+    
+    progress(1.0, desc="Complete!")
+    
+    # Calculate metrics
+    metrics = f"Prompt: {prompt_text}\nModality: {modality}\nProcessed: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+    
+    return result, "✅ Segmentation complete!", metrics
+
+def create_downloadable_result(output_path, prompt_text):
+    """Create a downloadable file with metadata."""
+    return output_path  # Gradio File component handles downloads automatically
+
+def process_batch_enhanced(image_files, prompt_text, modality, window_type,
+                          brightness=1.0, contrast=1.0, colormap='spring',
+                          transparency=0.5, progress=gr.Progress()):
+    """Process multiple images with enhanced features and create ZIP download."""
+    if model is None or processor is None:
+        return [], None, "❌ Error: Model not loaded."
+    
+    if not image_files:
+        return [], None, "⚠️ Please upload medical image files."
+    
+    # Handle single file or list of files
+    if isinstance(image_files, str):
+        image_files = [image_files]
+    
+    results = []
+    total = len(image_files)
+    
+    for idx, image_file in enumerate(image_files):
+        if image_file is None:
+            continue
+        
+        progress((idx + 1) / total, desc=f"Processing image {idx + 1}/{total}...")
+        
+        result = process_medical_image_enhanced(
+            image_file, prompt_text, modality, window_type,
+            brightness, contrast, colormap, transparency
+        )
+        
+        if result:
+            results.append(result)
+    
+    if not results:
+        return [], None, "❌ No images were processed successfully."
+    
+    # Create ZIP file with all results
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
+        for idx, result_path in enumerate(results):
+            if os.path.exists(result_path):
+                filename = f"segmentation_{idx + 1}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+                zip_file.write(result_path, filename)
+    
+    zip_buffer.seek(0)
+    zip_path = tempfile.NamedTemporaryFile(delete=False, suffix='.zip')
+    zip_path.write(zip_buffer.read())
+    zip_path.close()
+    
+    status = f"✅ Processed {len(results)}/{total} images successfully!\nZIP file ready for download."
+    return results, zip_path.name, status
+
 # Create Gradio Interface
 demo_file_path = demo_dicom_path if demo_file_available and os.path.exists(demo_dicom_path) else None
 
@@ -733,7 +1066,10 @@ def navigate_slice(slice_idx, image_files, selected_subject, prompt_text, modali
     
     return None, f"Invalid slice index: {slice_idx}"
 
-with gr.Blocks() as demo:
+with gr.Blocks(css="""
+    .enhanced-tab { padding: 20px; }
+    .download-btn { margin-top: 10px; }
+""") as demo:
     gr.Markdown("# 🏥 NeuroSAM 3: Medical Image Segmentation")
     
     demo_info = ""
@@ -1028,6 +1364,174 @@ with gr.Blocks() as demo:
                         interactive=False,
                         lines=3
                     )
+        
+        # NEW ENHANCED TABS
+        with gr.Tab("✨ Enhanced Single Image"):
+            gr.Markdown("**Enhanced version with image adjustments, visualization options, and progress tracking**")
+            with gr.Row():
+                with gr.Column():
+                    file_input_enh = gr.File(
+                        label="Upload Medical Image (DICOM .dcm, PNG, JPG)", 
+                        file_types=[".dcm", ".png", ".jpg", ".jpeg"],
+                        type="filepath",
+                        value=demo_file_path
+                    )
+                    
+                    text_input_enh = gr.Textbox(
+                        label="Text Prompt", 
+                        value="brain", 
+                        placeholder="e.g. brain, tumor, skull, eyes",
+                        info="Describe what anatomical structure or region you want to segment"
+                    )
+                    
+                    with gr.Row():
+                        modality_enh = gr.Dropdown(
+                            ["CT", "MRI"], 
+                            label="Modality", 
+                            value="MRI",
+                            info="Select the imaging modality"
+                        )
+                        window_enh = gr.Dropdown(
+                            ["Brain (Grey Matter)", "Bone (Skull)", "Soft Tissue (Face)"], 
+                            label="Windowing Strategy (CT only)", 
+                            value="Brain (Grey Matter)",
+                            info="CT windowing preset (ignored for MRI)"
+                        )
+                    
+                    # NEW: Image adjustment controls
+                    gr.Markdown("### 🎨 Image Adjustments")
+                    brightness_slider = gr.Slider(
+                        0.5, 2.0, value=1.0, step=0.1,
+                        label="Brightness",
+                        info="Adjust image brightness (0.5 = darker, 2.0 = brighter)"
+                    )
+                    contrast_slider = gr.Slider(
+                        0.5, 2.0, value=1.0, step=0.1,
+                        label="Contrast",
+                        info="Adjust image contrast (0.5 = lower contrast, 2.0 = higher contrast)"
+                    )
+                    
+                    # NEW: Visualization options
+                    gr.Markdown("### 🎭 Visualization Options")
+                    colormap_dropdown = gr.Dropdown(
+                        ["spring", "cool", "hot", "viridis", "plasma", "jet", "rainbow"],
+                        label="Mask Colormap",
+                        value="spring",
+                        info="Color scheme for segmentation overlay"
+                    )
+                    transparency_slider = gr.Slider(
+                        0.0, 1.0, value=0.5, step=0.1,
+                        label="Mask Transparency",
+                        info="Transparency of segmentation overlay (0.0 = opaque, 1.0 = transparent)"
+                    )
+                    
+                    submit_enh_btn = gr.Button("Segment with Progress", variant="primary", size="lg")
+                    
+                with gr.Column():
+                    # Progress indicator
+                    progress_text = gr.Textbox(
+                        label="Progress",
+                        value="Ready. Upload a medical image file to begin.",
+                        interactive=False
+                    )
+                    
+                    image_output_enh = gr.Image(
+                        label="Segmentation Result",
+                        type="filepath"
+                    )
+                    
+                    # NEW: Download button
+                    download_output = gr.File(
+                        label="Download Result",
+                        visible=True
+                    )
+                    
+                    # NEW: Metrics display
+                    gr.Markdown("### 📊 Metrics")
+                    metrics_text = gr.Textbox(
+                        label="Segmentation Info",
+                        value="",
+                        lines=3,
+                        interactive=False
+                    )
+        
+        with gr.Tab("✨ Enhanced Batch Processing"):
+            gr.Markdown("**Enhanced batch processing with ZIP download and progress tracking**")
+            with gr.Row():
+                with gr.Column():
+                    files_input_enh_batch = gr.File(
+                        label="Upload Multiple Images (Select multiple files)", 
+                        file_types=[".dcm", ".png", ".jpg", ".jpeg"],
+                        file_count="multiple",
+                        type="filepath",
+                        info="Upload multiple images to process in batch"
+                    )
+                    
+                    text_input_enh_batch = gr.Textbox(
+                        label="Text Prompt", 
+                        value="brain", 
+                        placeholder="e.g. brain, tumor, skull, eyes"
+                    )
+                    
+                    with gr.Row():
+                        modality_enh_batch = gr.Dropdown(
+                            ["CT", "MRI"], 
+                            label="Modality", 
+                            value="MRI"
+                        )
+                        window_enh_batch = gr.Dropdown(
+                            ["Brain (Grey Matter)", "Bone (Skull)", "Soft Tissue (Face)"], 
+                            label="Windowing Strategy (CT only)", 
+                            value="Brain (Grey Matter)"
+                        )
+                    
+                    # Image adjustments
+                    gr.Markdown("### 🎨 Image Adjustments")
+                    brightness_slider_batch = gr.Slider(
+                        0.5, 2.0, value=1.0, step=0.1,
+                        label="Brightness"
+                    )
+                    contrast_slider_batch = gr.Slider(
+                        0.5, 2.0, value=1.0, step=0.1,
+                        label="Contrast"
+                    )
+                    
+                    # Visualization options
+                    gr.Markdown("### 🎭 Visualization Options")
+                    colormap_dropdown_batch = gr.Dropdown(
+                        ["spring", "cool", "hot", "viridis", "plasma", "jet", "rainbow"],
+                        label="Mask Colormap",
+                        value="spring"
+                    )
+                    transparency_slider_batch = gr.Slider(
+                        0.0, 1.0, value=0.5, step=0.1,
+                        label="Mask Transparency"
+                    )
+                    
+                    submit_enh_batch_btn = gr.Button("Process Batch with Progress", variant="primary", size="lg")
+                    
+                with gr.Column():
+                    gallery_output_enh = gr.Gallery(
+                        label="Segmentation Gallery",
+                        show_label=True,
+                        elem_id="gallery",
+                        columns=2,
+                        rows=2,
+                        height="auto"
+                    )
+                    
+                    # Batch download ZIP
+                    batch_download_output = gr.File(
+                        label="Download All Results (ZIP)",
+                        visible=True
+                    )
+                    
+                    status_enh_batch_text = gr.Textbox(
+                        label="Status",
+                        value="Ready. Upload multiple images to process in batch.",
+                        interactive=False,
+                        lines=4
+                    )
 
     # Single image processing
     load_demo_btn.click(
@@ -1104,6 +1608,36 @@ with gr.Blocks() as demo:
         fn=process_with_ground_truth,
         inputs=[file_input_gt, gt_mask_input, text_input_gt, modality_dropdown_gt, window_dropdown_gt],
         outputs=[image_output_gt, comparison_output, dice_score_text, iou_score_text, status_gt_text]
+    )
+    
+    # Enhanced single image processing
+    def process_enhanced_wrapper(image_file, prompt_text, modality, window_type,
+                                  brightness, contrast, colormap, transparency, progress=gr.Progress()):
+        """Wrapper to return both image and download file."""
+        result, status, metrics = process_with_progress(
+            image_file, prompt_text, modality, window_type,
+            brightness, contrast, colormap, transparency, progress
+        )
+        download_file = result if result else None
+        return result, status, metrics, download_file
+    
+    submit_enh_btn.click(
+        fn=process_enhanced_wrapper,
+        inputs=[
+            file_input_enh, text_input_enh, modality_enh, window_enh,
+            brightness_slider, contrast_slider, colormap_dropdown, transparency_slider
+        ],
+        outputs=[image_output_enh, progress_text, metrics_text, download_output]
+    )
+    
+    # Enhanced batch processing
+    submit_enh_batch_btn.click(
+        fn=process_batch_enhanced,
+        inputs=[
+            files_input_enh_batch, text_input_enh_batch, modality_enh_batch, window_enh_batch,
+            brightness_slider_batch, contrast_slider_batch, colormap_dropdown_batch, transparency_slider_batch
+        ],
+        outputs=[gallery_output_enh, batch_download_output, status_enh_batch_text]
     )
 
 if __name__ == "__main__":
