@@ -30,6 +30,7 @@ except ImportError:
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 from scipy import ndimage
+from huggingface_hub import login
 
 # Try to import nibabel for NIFTI support (optional)
 try:
@@ -48,7 +49,6 @@ if not hf_token:
 else:
     # Login to Hugging Face Hub (only if token is provided)
     try:
-        from huggingface_hub import login
         login(token=hf_token, add_to_git_credential=False)
     except Exception as e:
         print(f"⚠️ Could not login to HF Hub (non-critical): {e}")
