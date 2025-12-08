@@ -20,8 +20,8 @@ try:
     SAM3_AVAILABLE = True
 except ImportError:
     print("⚠️ Warning: Sam3Processor/Sam3Model not found in transformers.")
-    print("⚠️ Please ensure transformers>=4.45.0 is installed.")
-    print("⚠️ You may need: pip install transformers>=4.45.0")
+    print("⚠️ SAM3 requires transformers from GitHub main branch.")
+    print("⚠️ Install with: pip install git+https://github.com/huggingface/transformers.git")
     SAM3_AVAILABLE = False
     # Create dummy classes to prevent import errors
     Sam3Processor = None
@@ -60,7 +60,7 @@ processor = None
 
 if not SAM3_AVAILABLE:
     print("❌ SAM 3 classes not available in transformers library.")
-    print("❌ Please install: pip install transformers>=4.45.0")
+    print("❌ Install with: pip install git+https://github.com/huggingface/transformers.git")
     print("⚠️ App will start but segmentation features will be disabled.")
 else:
     # SAM 3 model identifier - matching official implementation
@@ -84,7 +84,8 @@ else:
         except Exception as e:
             print(f"⚠️ Failed to load SAM 3 model: {e}")
             print("Ensure you have:")
-            print("  1. transformers>=4.45.0 for SAM 3 support")
+            print("  1. transformers from GitHub main branch for SAM 3 support")
+            print("     Install with: pip install git+https://github.com/huggingface/transformers.git")
             print("  2. Valid Hugging Face token with access to SAM 3")
             print("  3. Sufficient memory for the model")
             print("⚠️ App will start but segmentation features will be disabled until model loads.")
@@ -2279,11 +2280,10 @@ with gr.Blocks() as demo:
             with gr.Row():
                 with gr.Column():
                     files_input = gr.File(
-                        label="Upload Multiple Images/Slices (Select multiple files)", 
+                        label="Upload Multiple Images/Slices - Images are automatically grouped by subject ID", 
                         file_types=[".dcm", ".png", ".jpg", ".jpeg"],
                         file_count="multiple",
-                        type="filepath",
-                        info="Upload multiple slices from the same subject (e.g., axial MRI slices). Images are automatically grouped by subject ID."
+                        type="filepath"
                     )
                     
                     subject_dropdown = gr.Dropdown(
@@ -2422,10 +2422,9 @@ with gr.Blocks() as demo:
                     )
                     
                     gt_mask_input = gr.File(
-                        label="Upload Ground Truth Mask (PNG, JPG)", 
+                        label="Upload Ground Truth Mask - Binary or labeled image (PNG, JPG)", 
                         file_types=[".png", ".jpg", ".jpeg"],
-                        type="filepath",
-                        info="Upload the ground truth segmentation mask (binary or labeled image)"
+                        type="filepath"
                     )
                     
                     text_input_gt = gr.Textbox(
@@ -2578,11 +2577,10 @@ with gr.Blocks() as demo:
             with gr.Row():
                 with gr.Column():
                     files_input_enh_batch = gr.File(
-                        label="Upload Multiple Images (Select multiple files)", 
+                        label="Upload Multiple Images for Batch Processing", 
                         file_types=[".dcm", ".png", ".jpg", ".jpeg"],
                         file_count="multiple",
-                        type="filepath",
-                        info="Upload multiple images to process in batch"
+                        type="filepath"
                     )
                     
                     text_input_enh_batch = gr.Textbox(

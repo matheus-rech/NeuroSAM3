@@ -90,15 +90,25 @@ A comprehensive medical image segmentation application using SAM 3 (Segment Anyt
 - PyTorch
 - Gradio
 - PyDICOM
-- Transformers (with SAM 3 support)
+- Transformers (SAM 3 requires latest version from GitHub)
 - nibabel (for NIFTI export)
 - scipy (for ROI statistics)
+
+## Installation
+
+To install the required dependencies:
+
+```bash
+pip install -r requirements.txt
+```
+
+**Note:** SAM 3 is only available in the development version of transformers. The requirements.txt file automatically installs it from the GitHub repository.
 
 ## Model
 
 This app uses the SAM 3 model from Facebook/Meta. You need:
 - A Hugging Face account
-- Access token with read permissions for the SAM 3 model
+- Access token with read permissions for the SAM 3 model (get it from https://huggingface.co/settings/tokens)
 - Set `HF_TOKEN` environment variable in Space settings
 
 ## Public Datasets
