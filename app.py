@@ -122,10 +122,8 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
         # Move model to device and set appropriate dtype
         # Note: For nn.Module, .to() modifies in-place and returns self
         # This is safe because @spaces.GPU ensures sequential execution (no concurrent access)
-        if device == "cuda":
-            model.to(device=device, dtype=torch.float16)
-        else:
-            model.to(device=device)
+        dtype = torch.float16 if device == "cuda" else torch.float32
+        model.to(device=device, dtype=dtype)
         
         # Prepare inputs - matching official implementation
         inputs = processor(images=pil_image, text=prompt_text.strip(), return_tensors="pt").to(device)
@@ -156,10 +154,11 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
         import traceback
         traceback.print_exc()
         # Make sure to move model back to CPU even on error
-        try:
-            model.to("cpu")
-        except (RuntimeError, AttributeError) as cleanup_error:
-            print(f"⚠️ Could not move model back to CPU: {cleanup_error}")
+        if model is not None:
+            try:
+                model.to("cpu")
+            except RuntimeError as cleanup_error:
+                print(f"⚠️ Could not move model back to CPU: {cleanup_error}")
         return None
 
 # Create Sample DICOM File for Demo
