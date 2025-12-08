@@ -9,6 +9,7 @@ on:
 jobs:
   sync-to-hf:
     runs-on: ubuntu-latest
+    environment: copilot  # Use the copilot environment for secrets
     env:
       HF_SPACE_URL: https://huggingface.co/spaces/mmrech/NeuroSAM3
     steps:
