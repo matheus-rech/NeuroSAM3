@@ -94,7 +94,7 @@ else:
             model = None
             processor = None
 
-@spaces.GPU
+@spaces.GPU(duration=60)
 def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5):
     """
     Run SAM 3 inference - matching official implementation from akhaliq/sam3.
