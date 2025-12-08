@@ -109,26 +109,36 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
         mask_threshold: Mask threshold (higher = sharper masks)
     
     Returns:
-        results dict with 'masks' and 'scores' keys (all on CPU), or None if failed
+        results dict with 'masks' and 'scores' as numpy arrays or lists, or None if failed
     """
     if model is None or processor is None:
         print("❌ Model not loaded - please check HF_TOKEN and model availability")
         raise ValueError("SAM 3 model not loaded. Please check that HF_TOKEN is set correctly and the model is accessible.")
     
-    def move_to_cpu(obj):
-        """Recursively move all tensors in a data structure to CPU."""
+    def to_serializable(obj):
+        """
+        Convert all tensors to numpy arrays or Python primitives for safe serialization.
+        This ensures NO PyTorch tensors (CPU or CUDA) are in the return value.
+        """
         if isinstance(obj, torch.Tensor):
-            result = obj.cpu()
-            print(f"🔄 Moved tensor to CPU: shape={result.shape}, dtype={result.dtype}, device={result.device}")
+            # Convert to numpy array (works for both CPU and CUDA tensors)
+            result = obj.cpu().numpy()
+            print(f"🔄 Converted tensor to numpy: shape={result.shape}, dtype={result.dtype}")
             return result
         elif isinstance(obj, dict):
-            return {k: move_to_cpu(v) for k, v in obj.items()}
+            return {k: to_serializable(v) for k, v in obj.items()}
         elif isinstance(obj, list):
-            return [move_to_cpu(item) for item in obj]
+            return [to_serializable(item) for item in obj]
         elif isinstance(obj, tuple):
-            return tuple(move_to_cpu(item) for item in obj)
-        else:
+            return tuple(to_serializable(item) for item in obj)
+        elif isinstance(obj, (int, float, str, bool, type(None))):
             return obj
+        elif hasattr(obj, 'item'):  # numpy scalar
+            return obj.item()
+        else:
+            # For unknown types, try to convert to string representation
+            print(f"⚠️  Unknown type encountered: {type(obj)}, converting to string")
+            return str(obj)
     
     try:
         # Determine device and move model to GPU if available (CUDA initialization happens here, inside @spaces.GPU)
@@ -167,21 +177,21 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
         if isinstance(results, dict):
             print(f"📊 Results keys: {results.keys()}")
             for key, value in results.items():
-                print(f"  - {key}: type={type(value)}, is_tensor={isinstance(value, torch.Tensor)}")
+                print(f"  - {key}: type={type(value)}")
                 if isinstance(value, torch.Tensor):
-                    print(f"    tensor device={value.device}, shape={value.shape}")
+                    print(f"    tensor device={value.device}, shape={value.shape}, dtype={value.dtype}")
                 elif isinstance(value, list) and len(value) > 0:
                     print(f"    list length={len(value)}, first item type={type(value[0])}")
                     if isinstance(value[0], torch.Tensor):
                         print(f"    first tensor device={value[0].device}")
         
-        # CRITICAL: Move ALL tensors to CPU before returning to avoid CUDA init in main process
-        # When results cross process boundary (GPU worker -> main), CUDA tensors trigger CUDA init
-        # Use recursive function to ensure we catch all tensors in nested structures
-        print(f"🔄 Moving all tensors to CPU...")
-        results = move_to_cpu(results)
+        # CRITICAL: Convert ALL tensors to numpy arrays before returning
+        # This ensures NO PyTorch tensors (CPU or CUDA) cross the process boundary
+        # Numpy arrays are safely serializable without triggering CUDA init
+        print(f"🔄 Converting all tensors to numpy arrays...")
+        results = to_serializable(results)
         
-        print(f"✅ All tensors moved to CPU")
+        print(f"✅ All tensors converted to serializable format")
         
         # Move model back to CPU to free GPU memory (important for Spaces)
         model.to("cpu")
