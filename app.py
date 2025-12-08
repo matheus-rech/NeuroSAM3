@@ -137,7 +137,7 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
             return obj.item()
         else:
             # For unknown types, try to convert to string representation
-            print(f"⚠️  Unknown type encountered: {type(obj)}, converting to string")
+            print(f"⚠️ Unknown type encountered: {type(obj)}, converting to string")
             return str(obj)
     
     try:
@@ -147,7 +147,9 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
         
         # Move model to device and set appropriate dtype
         # Note: For nn.Module, .to() modifies in-place and returns self
-        # This is safe because @spaces.GPU ensures sequential execution (no concurrent access)
+        # IMPORTANT: @spaces.GPU ensures sequential execution - requests are queued and processed
+        # one at a time, so there's NO concurrent access to the model. This makes in-place
+        # modification safe despite model being a global variable.
         dtype = torch.float16 if device == "cuda" else torch.float32
         model.to(device=device, dtype=dtype)
         print(f"✅ Model moved to {device} with dtype {dtype}")
