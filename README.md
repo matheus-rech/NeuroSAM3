@@ -4,9 +4,9 @@ emoji: 🏥
 colorFrom: blue
 colorTo: purple
 sdk: gradio
-sdk_version: 4.0.0
+sdk_version: 6.0.2
 app_file: app.py
-pinned: false
+pinned: true
 license: apache-2.0
 ---
 
