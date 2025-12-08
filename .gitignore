@@ -41,3 +41,6 @@ Thumbs.db
 # Demo files (optional - uncomment if you don't want demo files in repo)
 # demo_brain_mri.dcm
 
+# Setup scripts (keep these)
+!setup_github_sync.sh
+
