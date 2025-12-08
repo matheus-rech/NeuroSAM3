@@ -55,7 +55,8 @@ else:
 
 # Load SAM 3 Model
 print("🧠 Loading SAM 3 Model...")
-device = "cuda" if torch.cuda.is_available() else "cpu"
+# IMPORTANT: For HF Spaces with Stateless GPU, load model on CPU in main process
+# Model will be moved to GPU inside @spaces.GPU decorated functions
 model = None
 processor = None
 
@@ -73,15 +74,17 @@ else:
         processor = None
     else:
         try:
-            # Load model with proper dtype (float16 for GPU, float32 for CPU) - matching official implementation
+            # Load model on CPU to avoid CUDA initialization in main process (for HF Spaces Stateless GPU)
+            # Model will be moved to GPU inside @spaces.GPU decorated functions
             model = Sam3Model.from_pretrained(
                 SAM_MODEL_ID, 
-                torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+                torch_dtype=torch.float32,  # Load as float32 on CPU
                 token=hf_token
-            ).to(device)
+            )
             processor = Sam3Processor.from_pretrained(SAM_MODEL_ID, token=hf_token)
             model.eval()
-            print(f"✅ SAM 3 Model Loaded Successfully! ({SAM_MODEL_ID})")
+            print(f"✅ SAM 3 Model Loaded Successfully on CPU! ({SAM_MODEL_ID})")
+            print("💡 Model will be moved to GPU when inference is called")
         except Exception as e:
             print(f"⚠️ Failed to load SAM 3 model: {e}")
             print("Ensure you have:")
@@ -106,13 +109,51 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
         mask_threshold: Mask threshold (higher = sharper masks)
     
     Returns:
-        results dict with 'masks' and 'scores' keys, or None if failed
+        results dict with 'masks' and 'scores' as numpy arrays or lists, or None if failed
     """
     if model is None or processor is None:
         print("❌ Model not loaded - please check HF_TOKEN and model availability")
         raise ValueError("SAM 3 model not loaded. Please check that HF_TOKEN is set correctly and the model is accessible.")
     
+    def to_serializable(obj):
+        """
+        Convert all tensors to numpy arrays or Python primitives for safe serialization.
+        This ensures NO PyTorch tensors (CPU or CUDA) are in the return value.
+        """
+        if isinstance(obj, torch.Tensor):
+            # Convert to numpy array (works for both CPU and CUDA tensors)
+            result = obj.cpu().numpy()
+            print(f"🔄 Converted tensor to numpy: shape={result.shape}, dtype={result.dtype}")
+            return result
+        elif isinstance(obj, dict):
+            return {k: to_serializable(v) for k, v in obj.items()}
+        elif isinstance(obj, list):
+            return [to_serializable(item) for item in obj]
+        elif isinstance(obj, tuple):
+            return tuple(to_serializable(item) for item in obj)
+        elif isinstance(obj, (int, float, str, bool, type(None))):
+            return obj
+        elif hasattr(obj, 'item'):  # numpy scalar
+            return obj.item()
+        else:
+            # For unknown types, try to convert to string representation
+            print(f"⚠️ Unknown type encountered: {type(obj)}, converting to string")
+            return str(obj)
+    
     try:
+        # Determine device and move model to GPU if available (CUDA initialization happens here, inside @spaces.GPU)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        print(f"🔧 Using device: {device}")
+        
+        # Move model to device and set appropriate dtype
+        # Note: For nn.Module, .to() modifies in-place and returns self
+        # IMPORTANT: @spaces.GPU ensures sequential execution - requests are queued and processed
+        # one at a time, so there's NO concurrent access to the model. This makes in-place
+        # modification safe despite model being a global variable.
+        dtype = torch.float16 if device == "cuda" else torch.float32
+        model.to(device=device, dtype=dtype)
+        print(f"✅ Model moved to {device} with dtype {dtype}")
+        
         # Prepare inputs - matching official implementation
         inputs = processor(images=pil_image, text=prompt_text.strip(), return_tensors="pt").to(device)
         
@@ -124,6 +165,8 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
         with torch.no_grad():
             outputs = model(**inputs)
         
+        print(f"🧠 Inference complete, processing results...")
+        
         # Post-process using processor method - matching official implementation
         results = processor.post_process_instance_segmentation(
             outputs,
@@ -132,12 +175,42 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
             target_sizes=inputs.get("original_sizes").tolist() if "original_sizes" in inputs else [pil_image.size[::-1]]
         )[0]  # Get first batch result
         
+        print(f"📊 Results type: {type(results)}")
+        if isinstance(results, dict):
+            print(f"📊 Results keys: {results.keys()}")
+            for key, value in results.items():
+                print(f"  - {key}: type={type(value)}")
+                if isinstance(value, torch.Tensor):
+                    print(f"    tensor device={value.device}, shape={value.shape}, dtype={value.dtype}")
+                elif isinstance(value, list) and len(value) > 0:
+                    print(f"    list length={len(value)}, first item type={type(value[0])}")
+                    if isinstance(value[0], torch.Tensor):
+                        print(f"    first tensor device={value[0].device}")
+        
+        # CRITICAL: Convert ALL tensors to numpy arrays before returning
+        # This ensures NO PyTorch tensors (CPU or CUDA) cross the process boundary
+        # Numpy arrays are safely serializable without triggering CUDA init
+        print(f"🔄 Converting all tensors to numpy arrays...")
+        results = to_serializable(results)
+        
+        print(f"✅ All tensors converted to serializable format")
+        
+        # Move model back to CPU to free GPU memory (important for Spaces)
+        model.to("cpu")
+        print(f"✅ Model moved back to CPU")
+        
         return results
         
     except Exception as e:
         print(f"❌ Error during SAM 3 inference: {e}")
         import traceback
         traceback.print_exc()
+        # Make sure to move model back to CPU even on error
+        if model is not None:
+            try:
+                model.to("cpu")
+            except RuntimeError as cleanup_error:
+                print(f"⚠️ Could not move model back to CPU: {cleanup_error}")
         return None
 
 # Create Sample DICOM File for Demo

@@ -15,11 +15,13 @@ print("=" * 70)
 
 # Test 1: Check if app.py exists and is readable
 print("\n[1/8] Checking app.py file...")
-app_path = "/Users/matheusrech/colab/NeuroSAM3/app.py"
+# Use path relative to this script
+script_dir = os.path.dirname(os.path.abspath(__file__))
+app_path = os.path.join(script_dir, "app.py")
 if not os.path.exists(app_path):
-    print("❌ ERROR: app.py not found!")
+    print(f"❌ ERROR: app.py not found at {app_path}!")
     sys.exit(1)
-print("✅ app.py found")
+print(f"✅ app.py found at {app_path}")
 
 # Test 2: Check Python syntax
 print("\n[2/8] Checking Python syntax...")
@@ -162,8 +164,8 @@ if 'processed_results_cache' not in code:
     errors_found.append("processed_results_cache not defined")
 
 # Check if demo.launch() exists
-if 'demo.launch()' not in code:
-    errors_found.append("demo.launch() not found")
+if 'demo.launch(' not in code:
+    errors_found.append("demo.launch() call not found")
 
 # Check for HF_TOKEN handling
 if 'HF_TOKEN' not in code:
