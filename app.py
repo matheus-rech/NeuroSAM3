@@ -2280,7 +2280,7 @@ with gr.Blocks() as demo:
             with gr.Row():
                 with gr.Column():
                     files_input = gr.File(
-                        label="Upload Multiple Images/Slices - Images are automatically grouped by subject ID", 
+                        label="Upload Multiple Images/Slices (Select multiple files)", 
                         file_types=[".dcm", ".png", ".jpg", ".jpeg"],
                         file_count="multiple",
                         type="filepath"
@@ -2422,7 +2422,7 @@ with gr.Blocks() as demo:
                     )
                     
                     gt_mask_input = gr.File(
-                        label="Upload Ground Truth Mask - Binary or labeled image (PNG, JPG)", 
+                        label="Upload Ground Truth Mask (PNG, JPG)", 
                         file_types=[".png", ".jpg", ".jpeg"],
                         type="filepath"
                     )
