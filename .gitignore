@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+.venv
+*.egg-info/
+dist/
+build/
+
+# Gradio local files
+.gradio/
+.config/
+
+# Temporary files
+*.dcm
+*.png
+*.jpg
+*.jpeg
+*.tmp
+*.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test files (optional - uncomment if you don't want test files in repo)
+# test_app.py
+
+# Demo files (optional - uncomment if you don't want demo files in repo)
+# demo_brain_mri.dcm
+
