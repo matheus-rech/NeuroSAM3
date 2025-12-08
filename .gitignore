@@ -37,6 +37,7 @@ Thumbs.db
 
 # Test files (optional - uncomment if you don't want test files in repo)
 # test_app.py
+test_fixes.py
 
 # Demo files (optional - uncomment if you don't want demo files in repo)
 # demo_brain_mri.dcm
