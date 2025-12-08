@@ -583,9 +583,10 @@ def process_slices_for_viewer(image_files, selected_subject, prompt_text, modali
         
         # Update subject dropdown choices
         choices = []
-        for sid, files in sorted(subject_groups.items()):
+        for sid, info in sorted(subject_groups.items()):
             marker = "✓" if sid == subject_id else ""
-            choices.append(f"{marker} {sid} ({len(files)} slices)")
+            num_files = len(info['files'])
+            choices.append(f"{marker} {sid} ({num_files} slices)")
         
         return results[0], max_slices, status, slice_info, gr.Dropdown(choices=choices, value=choices[0] if choices else None), f"Viewing: {subject_id}"
     else:
@@ -607,7 +608,8 @@ def navigate_slice(slice_idx, image_files, selected_subject, prompt_text, modali
     if not subject_id or subject_id not in subject_groups:
         return None, "No slices loaded"
     
-    subject_files = subject_groups[subject_id]
+    subject_info = subject_groups[subject_id]
+    subject_files = subject_info['files']
     slice_idx = int(slice_idx)
     cache_key = f"{subject_id}_{len(subject_files)}_{prompt_text}_{modality}"
     
