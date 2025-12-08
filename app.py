@@ -120,12 +120,12 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
         device = "cuda" if torch.cuda.is_available() else "cpu"
         
         # Move model to device and set appropriate dtype
-        # Note: .to() is an in-place operation that modifies the global model object
-        # This is safe because @spaces.GPU ensures sequential execution
+        # Note: For nn.Module, .to() modifies in-place and returns self
+        # This is safe because @spaces.GPU ensures sequential execution (no concurrent access)
         if device == "cuda":
-            model.to(device).to(torch.float16)
+            model.to(device=device, dtype=torch.float16)
         else:
-            model.to(device)
+            model.to(device=device)
         
         # Prepare inputs - matching official implementation
         inputs = processor(images=pil_image, text=prompt_text.strip(), return_tensors="pt").to(device)

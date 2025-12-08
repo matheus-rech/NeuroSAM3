@@ -164,8 +164,8 @@ if 'processed_results_cache' not in code:
     errors_found.append("processed_results_cache not defined")
 
 # Check if demo.launch() exists
-if 'demo.launch' not in code:
-    errors_found.append("demo.launch() not found")
+if 'demo.launch(' not in code:
+    errors_found.append("demo.launch() call not found")
 
 # Check for HF_TOKEN handling
 if 'HF_TOKEN' not in code:
