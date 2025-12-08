@@ -10,4 +10,5 @@ huggingface-hub>=0.20.0
 nibabel>=5.0.0
 scipy>=1.10.0
 spaces
+cachetools>=5.0.0
 

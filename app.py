@@ -3,6 +3,7 @@ NeuroSAM 3: Medical Image Segmentation App
 A Gradio app for segmenting medical images (CT/MRI) using SAM 3
 """
 
+from typing import Optional, Tuple, List, Dict, Any, Union
 import os
 import tempfile
 import zipfile
@@ -16,21 +17,59 @@ import torch
 import pydicom
 import numpy as np
 from PIL import Image, ImageEnhance, ImageDraw
-try:
-    from transformers import Sam3Processor, Sam3Model
-    SAM3_AVAILABLE = True
-except ImportError:
-    print("⚠️ Warning: Sam3Processor/Sam3Model not found in transformers.")
-    print("⚠️ SAM3 requires transformers from GitHub main branch.")
-    print("⚠️ Install with: pip install git+https://github.com/huggingface/transformers.git")
-    SAM3_AVAILABLE = False
-    # Create dummy classes to prevent import errors
-    Sam3Processor = None
-    Sam3Model = None
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 from scipy import ndimage
 from huggingface_hub import login
+
+# Import custom modules
+from config import (
+    DEMO_DICOM_PATH,
+    DEFAULT_THRESHOLD,
+    DEFAULT_MASK_THRESHOLD,
+    DEFAULT_COLORMAP,
+    DEFAULT_TRANSPARENCY,
+    DEFAULT_BRIGHTNESS,
+    DEFAULT_CONTRAST,
+    OUTPUT_DPI,
+    NIFTI_DEFAULT_NAME,
+)
+from logger_config import logger
+from models import initialize_model, is_model_loaded, get_model, get_processor, run_sam3_inference
+from dicom_utils import (
+    is_dicom_file,
+    process_dicom_to_pil,
+    process_standard_image_to_pil,
+)
+from validators import (
+    validate_image_file,
+    validate_prompt_text,
+    validate_modality,
+    validate_threshold,
+    validate_mask_threshold,
+    validate_coordinates,
+    validate_bounding_box,
+    validate_num_masks,
+    validate_transparency,
+    validate_brightness_contrast,
+    ValidationError,
+)
+from cache_manager import processed_results_cache
+from utils import (
+    extract_subject_id,
+    group_images_by_subject,
+    combine_masks,
+    create_output_image,
+    create_demo_dicom_file,
+)
+from segmentation import (
+    compare_with_ground_truth,
+    calculate_roi_statistics,
+    format_roi_statistics,
+    generate_grid_points,
+    calculate_dice_score,
+    calculate_iou_score,
+)
 
 # Try to import nibabel for NIFTI support (optional)
 try:
@@ -38,299 +77,43 @@ try:
     NIBABEL_AVAILABLE = True
 except ImportError:
     NIBABEL_AVAILABLE = False
-    print("⚠️ nibabel not available - NIFTI export disabled")
+    logger.warning("nibabel not available - NIFTI export disabled")
 
-# Hugging Face Token (must be set as HF_TOKEN environment variable in Space settings)
-hf_token = os.getenv("HF_TOKEN")
-if not hf_token:
-    print("⚠️ WARNING: HF_TOKEN environment variable not set!")
-    print("⚠️ Some features may not work. Please set HF_TOKEN in Space settings.")
-    hf_token = None  # Allow app to start, but model loading will fail gracefully
-else:
-    # Login to Hugging Face Hub (only if token is provided)
+# Initialize Hugging Face login
+from config import HF_TOKEN
+if HF_TOKEN:
     try:
-        login(token=hf_token, add_to_git_credential=False)
+        login(token=HF_TOKEN, add_to_git_credential=False)
+        logger.info("Logged in to Hugging Face Hub")
     except Exception as e:
-        print(f"⚠️ Could not login to HF Hub (non-critical): {e}")
-
-# Load SAM 3 Model
-print("🧠 Loading SAM 3 Model...")
-# IMPORTANT: For HF Spaces with Stateless GPU, load model on CPU in main process
-# Model will be moved to GPU inside @spaces.GPU decorated functions
-model = None
-processor = None
-
-if not SAM3_AVAILABLE:
-    print("❌ SAM 3 classes not available in transformers library.")
-    print("❌ Install with: pip install git+https://github.com/huggingface/transformers.git")
-    print("⚠️ App will start but segmentation features will be disabled.")
+        logger.warning(f"Could not login to HF Hub (non-critical): {e}")
 else:
-    # SAM 3 model identifier - matching official implementation
-    SAM_MODEL_ID = "facebook/sam3"
-    
-    if hf_token is None:
-        print("⚠️ Cannot load model: HF_TOKEN not set")
-        model = None
-        processor = None
-    else:
-        try:
-            # Load model on CPU to avoid CUDA initialization in main process (for HF Spaces Stateless GPU)
-            # Model will be moved to GPU inside @spaces.GPU decorated functions
-            model = Sam3Model.from_pretrained(
-                SAM_MODEL_ID, 
-                torch_dtype=torch.float32,  # Load as float32 on CPU
-                token=hf_token
-            )
-            processor = Sam3Processor.from_pretrained(SAM_MODEL_ID, token=hf_token)
-            model.eval()
-            print(f"✅ SAM 3 Model Loaded Successfully on CPU! ({SAM_MODEL_ID})")
-            print("💡 Model will be moved to GPU when inference is called")
-        except Exception as e:
-            print(f"⚠️ Failed to load SAM 3 model: {e}")
-            print("Ensure you have:")
-            print("  1. transformers from GitHub main branch for SAM 3 support")
-            print("     Install with: pip install git+https://github.com/huggingface/transformers.git")
-            print("  2. Valid Hugging Face token with access to SAM 3")
-            print("  3. Sufficient memory for the model")
-            print("⚠️ App will start but segmentation features will be disabled until model loads.")
-            # Don't raise - allow app to start and show error in UI
-            model = None
-            processor = None
+    logger.warning("HF_TOKEN not set - some features may not work")
 
-@spaces.GPU(duration=60)
-def run_sam3_inference(pil_image, prompt_text, threshold=0.1, mask_threshold=0.0):
-    """
-    Run SAM 3 inference - optimized for medical imaging.
-    
-    Args:
-        pil_image: PIL Image to segment
-        prompt_text: Text prompt for segmentation (e.g., "brain", "tumor", "skull")
-        threshold: Detection confidence threshold, range [0.0, 1.0] (default 0.1 for medical images).
-                   Lower values (0.0-0.3) are more permissive and better for subtle features.
-                   Higher values (0.5-1.0) require high confidence, may miss detections.
-        mask_threshold: Mask binarization threshold, range [0.0, 1.0] (default 0.0 for medical images).
-                       Lower values preserve more detail. Higher values create sharper masks.
-                       Medical images often benefit from 0.0 to capture subtle boundaries.
-    
-    Returns:
-        results dict with 'masks' and 'scores' as numpy arrays or lists, or None if failed
-    
-    Note:
-        Default thresholds (0.1, 0.0) are optimized for medical imaging where features
-        may be subtle or low-contrast. For natural images, higher thresholds (0.5, 0.5)
-        may be more appropriate.
-    """
-    if model is None or processor is None:
-        print("❌ Model not loaded - please check HF_TOKEN and model availability")
-        raise ValueError("SAM 3 model not loaded. Please check that HF_TOKEN is set correctly and the model is accessible.")
-    
-    def to_serializable(obj):
-        """
-        Convert all tensors to numpy arrays or Python primitives for safe serialization.
-        This ensures NO PyTorch tensors (CPU or CUDA) are in the return value.
-        """
-        if isinstance(obj, torch.Tensor):
-            # Convert to numpy array (works for both CPU and CUDA tensors)
-            result = obj.cpu().numpy()
-            print(f"🔄 Converted tensor to numpy: shape={result.shape}, dtype={result.dtype}")
-            return result
-        elif isinstance(obj, dict):
-            return {k: to_serializable(v) for k, v in obj.items()}
-        elif isinstance(obj, list):
-            return [to_serializable(item) for item in obj]
-        elif isinstance(obj, tuple):
-            return tuple(to_serializable(item) for item in obj)
-        elif isinstance(obj, (int, float, str, bool, type(None))):
-            return obj
-        elif hasattr(obj, 'item'):  # numpy scalar
-            return obj.item()
-        else:
-            # For unknown types, try to convert to string representation
-            print(f"⚠️ Unknown type encountered: {type(obj)}, converting to string")
-            return str(obj)
-    
-    try:
-        # Determine device and move model to GPU if available (CUDA initialization happens here, inside @spaces.GPU)
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        print(f"🔧 Using device: {device}")
-        
-        # Move model to device and set appropriate dtype
-        # Note: For nn.Module, .to() modifies in-place and returns self
-        # IMPORTANT: @spaces.GPU ensures sequential execution - requests are queued and processed
-        # one at a time, so there's NO concurrent access to the model. This makes in-place
-        # modification safe despite model being a global variable.
-        dtype = torch.float16 if device == "cuda" else torch.float32
-        model.to(device=device, dtype=dtype)
-        print(f"✅ Model moved to {device} with dtype {dtype}")
-        
-        # Prepare inputs - matching official implementation
-        inputs = processor(images=pil_image, text=prompt_text.strip(), return_tensors="pt").to(device)
-        
-        # Convert float32 inputs to model dtype (float16 for GPU) - matching official implementation
-        for key in inputs:
-            if isinstance(inputs[key], torch.Tensor) and inputs[key].dtype == torch.float32:
-                inputs[key] = inputs[key].to(model.dtype)
-        
-        with torch.no_grad():
-            outputs = model(**inputs)
-        
-        print(f"🧠 Inference complete, processing results...")
-        
-        # Post-process using processor method - matching official implementation
-        results = processor.post_process_instance_segmentation(
-            outputs,
-            threshold=threshold,
-            mask_threshold=mask_threshold,
-            target_sizes=inputs.get("original_sizes").tolist() if "original_sizes" in inputs else [pil_image.size[::-1]]
-        )[0]  # Get first batch result
-        
-        print(f"📊 Results type: {type(results)}")
-        if isinstance(results, dict):
-            print(f"📊 Results keys: {results.keys()}")
-            for key, value in results.items():
-                print(f"  - {key}: type={type(value)}")
-                if isinstance(value, torch.Tensor):
-                    print(f"    tensor device={value.device}, shape={value.shape}, dtype={value.dtype}")
-                elif isinstance(value, list) and len(value) > 0:
-                    print(f"    list length={len(value)}, first item type={type(value[0])}")
-                    if isinstance(value[0], torch.Tensor):
-                        print(f"    first tensor device={value[0].device}")
-        
-        # CRITICAL: Convert ALL tensors to numpy arrays before returning
-        # This ensures NO PyTorch tensors (CPU or CUDA) cross the process boundary
-        # Numpy arrays are safely serializable without triggering CUDA init
-        print(f"🔄 Converting all tensors to numpy arrays...")
-        results = to_serializable(results)
-        
-        print(f"✅ All tensors converted to serializable format")
-        
-        # Move model back to CPU to free GPU memory (important for Spaces)
-        model.to("cpu")
-        print(f"✅ Model moved back to CPU")
-        
-        return results
-        
-    except Exception as e:
-        print(f"❌ Error during SAM 3 inference: {e}")
-        import traceback
-        traceback.print_exc()
-        # Make sure to move model back to CPU even on error
-        if model is not None:
-            try:
-                model.to("cpu")
-            except RuntimeError as cleanup_error:
-                print(f"⚠️ Could not move model back to CPU: {cleanup_error}")
-        return None
+# Initialize SAM 3 Model
+logger.info("Loading SAM 3 Model...")
+model_loaded = initialize_model()
+if not model_loaded:
+    logger.warning("SAM 3 model failed to load - segmentation features will be disabled")
+
+# Get model and processor references
+model = get_model()
+processor = get_processor()
 
 # Create Sample DICOM File for Demo
-demo_dicom_path = "demo_brain_mri.dcm"
-demo_file_available = False
+demo_file_available = create_demo_dicom_file(DEMO_DICOM_PATH)
 
-try:
-    from pydicom.data import get_testdata_file
-    test_file = get_testdata_file("MR_small.dcm")
-    if test_file and os.path.exists(test_file):
-        import shutil
-        shutil.copy(test_file, demo_dicom_path)
-        demo_file_available = True
-        print(f"✅ Demo file ready: {demo_dicom_path}")
-except:
-    try:
-        # Create synthetic DICOM file
-        from pydicom.dataset import FileDataset, FileMetaDataset
-        from pydicom.uid import generate_uid
-        from datetime import datetime
-        
-        synthetic_image = np.random.randint(0, 255, (256, 256), dtype=np.uint16)
-        center_x, center_y = 128, 128
-        y, x = np.ogrid[:256, :256]
-        mask = (x - center_x)**2 + (y - center_y)**2 <= 100**2
-        synthetic_image[mask] = np.clip(synthetic_image[mask] + 50, 0, 255)
-        
-        file_meta = FileMetaDataset()
-        file_meta.MediaStorageSOPClassUID = '1.2.840.10008.5.1.4.1.1.4'
-        file_meta.MediaStorageSOPInstanceUID = generate_uid()
-        file_meta.TransferSyntaxUID = '1.2.840.10008.1.2.1'
-        
-        ds = FileDataset(demo_dicom_path, {}, file_meta=file_meta, preamble=b"\x00" * 128)
-        ds.PatientName = "Demo^Patient"
-        ds.PatientID = "DEMO001"
-        ds.Modality = "MR"
-        ds.Rows = 256
-        ds.Columns = 256
-        ds.BitsAllocated = 16
-        ds.BitsStored = 16
-        ds.HighBit = 15
-        ds.SamplesPerPixel = 1
-        ds.PixelRepresentation = 0
-        ds.PhotometricInterpretation = "MONOCHROME2"
-        ds.PixelSpacing = [1.0, 1.0]
-        ds.RescaleIntercept = "0"
-        ds.RescaleSlope = "1"
-        ds.PixelData = synthetic_image.tobytes()
-        
-        ds.save_as(demo_dicom_path, write_like_original=False)
-        demo_file_available = True
-        print(f"✅ Synthetic demo file created: {demo_dicom_path}")
-    except Exception as e:
-        print(f"⚠️ Could not create demo file: {e}")
+# compare_with_ground_truth is now imported from segmentation module
 
-def compare_with_ground_truth(pred_mask, gt_mask_path):
-    """Compare SAM 3 prediction with ground truth mask and return comparison metrics."""
-    try:
-        gt_mask = Image.open(gt_mask_path)
-        gt_array = np.array(gt_mask.convert('L')) > 127  # Binarize
-        
-        # Resize prediction mask to match ground truth if needed
-        if pred_mask.shape != gt_array.shape:
-            from PIL import Image as PILImage
-            pred_pil = PILImage.fromarray((pred_mask * 255).astype(np.uint8))
-            pred_pil = pred_pil.resize(gt_mask.size, PILImage.NEAREST)
-            pred_mask = np.array(pred_pil) > 127
-        
-        # Calculate metrics
-        intersection = np.logical_and(pred_mask, gt_array).sum()
-        union = np.logical_or(pred_mask, gt_array).sum()
-        dice_score = (2.0 * intersection) / (pred_mask.sum() + gt_array.sum()) if (pred_mask.sum() + gt_array.sum()) > 0 else 0.0
-        iou_score = intersection / union if union > 0 else 0.0
-        
-        # Create comparison visualization
-        fig, axes = plt.subplots(1, 3, figsize=(15, 5))
-        
-        axes[0].imshow(pred_mask, cmap='spring')
-        axes[0].set_title('SAM 3 Prediction')
-        axes[0].axis('off')
-        
-        axes[1].imshow(gt_array, cmap='cool')
-        axes[1].set_title('Ground Truth')
-        axes[1].axis('off')
-        
-        # Overlay comparison
-        comparison = np.zeros((*pred_mask.shape, 3))
-        comparison[pred_mask & gt_array] = [0, 1, 0]  # Green: True Positive
-        comparison[pred_mask & ~gt_array] = [1, 0, 0]  # Red: False Positive
-        comparison[~pred_mask & gt_array] = [0, 0, 1]  # Blue: False Negative
-        
-        axes[2].imshow(comparison)
-        axes[2].set_title(f'Comparison\nDice: {dice_score:.3f}, IoU: {iou_score:.3f}')
-        axes[2].axis('off')
-        
-        plt.tight_layout()
-        
-        output_file = tempfile.NamedTemporaryFile(delete=False, suffix='.png')
-        output_path = output_file.name
-        output_file.close()
-        
-        plt.savefig(output_path, bbox_inches='tight', dpi=100)
-        plt.close()
-        
-        return output_path, dice_score, iou_score
-    except Exception as e:
-        print(f"⚠️ Error comparing with ground truth: {e}")
-        return None, 0.0, 0.0
-
-def process_medical_image(image_file, prompt_text, modality, window_type, return_mask=False):
-    """Process a DICOM or standard image file (PNG/JPG) and perform segmentation using SAM 3.
+def process_medical_image(
+    image_file: Optional[str],
+    prompt_text: Optional[str],
+    modality: str,
+    window_type: str,
+    return_mask: bool = False
+) -> Optional[Union[str, Tuple[str, Optional[np.ndarray]]]]:
+    """
+    Process a DICOM or standard image file (PNG/JPG) and perform segmentation using SAM 3.
     
     Args:
         image_file: Path to image file
@@ -342,175 +125,81 @@ def process_medical_image(image_file, prompt_text, modality, window_type, return
     Returns:
         Path to output image, and optionally the mask array
     """
-    if model is None or processor is None:
-        print("❌ Error: Model not loaded.")
+    if not is_model_loaded():
+        logger.error("Model not loaded")
         return None
     
     if image_file is None:
         return None
     
-    if not prompt_text or not prompt_text.strip():
-        prompt_text = "brain"
+    # Validate inputs
+    is_valid, error = validate_image_file(image_file)
+    if not is_valid:
+        logger.error(f"Invalid image file: {error}")
+        return None
+    
+    is_valid, error = validate_modality(modality)
+    if not is_valid:
+        logger.error(f"Invalid modality: {error}")
+        return None
+    
+    is_valid, error, prompt_text = validate_prompt_text(prompt_text)
+    if not is_valid:
+        logger.error(f"Invalid prompt: {error}")
+        return None
     
     try:
-        file_path = image_file if isinstance(image_file, str) else str(image_file)
+        file_path = str(image_file)
         
-        if not os.path.exists(file_path):
-            print(f"❌ Error: File not found at {file_path}")
-            return None
-        
-        # Detect file type
-        file_ext = os.path.splitext(file_path)[1].lower()
-        is_dicom = file_ext == '.dcm'
-        
-        if is_dicom:
-            # Process DICOM file
-            ds = pydicom.dcmread(file_path)
-            
-            if not hasattr(ds, 'pixel_array'):
-                print("❌ Error: DICOM file does not contain pixel data.")
-                return None
-            
-            raw = ds.pixel_array.astype(np.float32)
-            slope = getattr(ds, 'RescaleSlope', 1)
-            intercept = getattr(ds, 'RescaleIntercept', 0)
-            img_hu = raw * slope + intercept
-
-            # Apply Windowing
-            if modality == "CT":
-                if window_type == "Brain (Grey Matter)":
-                    level, width = 40, 80
-                elif window_type == "Bone (Skull)":
-                    level, width = 500, 2000
-                else:
-                    level, width = 40, 400
-                img_min = level - (width / 2)
-                img_max = level + (width / 2)
-            else:  # MRI
-                img_min = np.percentile(img_hu, 1)
-                img_max = np.percentile(img_hu, 99)
-
-            img_range = img_max - img_min
-            if img_range <= 0:
-                img_min = np.min(img_hu)
-                img_max = np.max(img_hu)
-                img_range = img_max - img_min
-                if img_range <= 0:
-                    return None
-
-            img_windowed = (img_hu - img_min) / img_range
-            img_windowed = np.clip(img_windowed, 0, 1)
-            
-            img_uint8 = (img_windowed * 255).astype(np.uint8)
-            
-            if len(img_uint8.shape) == 2:
-                pil_image = Image.fromarray(img_uint8).convert('RGB')
-            else:
-                pil_image = Image.fromarray(img_uint8)
+        # Process image based on type
+        if is_dicom_file(file_path):
+            pil_image = process_dicom_to_pil(file_path, modality, window_type)
         else:
-            # Process standard image file (PNG, JPG, etc.)
-            pil_image = Image.open(file_path)
-            
-            # Convert to RGB if needed
-            if pil_image.mode != 'RGB':
-                pil_image = pil_image.convert('RGB')
-            
-            # Convert to numpy for normalization
-            img_array = np.array(pil_image)
-            
-            # Handle grayscale images
-            if len(img_array.shape) == 2:
-                img_array = np.stack([img_array] * 3, axis=-1)
-            
-            # Normalize image (percentile-based for MRI-like processing)
-            img_float = img_array.astype(np.float32)
-            if modality == "CT":
-                # For CT-like processing, use windowing
-                if window_type == "Brain (Grey Matter)":
-                    level, width = 40, 80
-                elif window_type == "Bone (Skull)":
-                    level, width = 500, 2000
-                else:
-                    level, width = 40, 400
-                img_min = level - (width / 2)
-                img_max = level + (width / 2)
-            else:  # MRI - use percentile normalization
-                img_min = np.percentile(img_float, 1)
-                img_max = np.percentile(img_float, 99)
-            
-            img_range = img_max - img_min
-            if img_range <= 0:
-                img_min = np.min(img_float)
-                img_max = np.max(img_float)
-                img_range = img_max - img_min
-                if img_range <= 0:
-                    return None
-            
-            img_normalized = (img_float - img_min) / img_range
-            img_normalized = np.clip(img_normalized, 0, 1)
-            img_uint8 = (img_normalized * 255).astype(np.uint8)
-            
-            pil_image = Image.fromarray(img_uint8.astype(np.uint8))
-
-        # Run SAM 3 Inference - using helper function matching official implementation
-        # Lower thresholds for medical images to ensure detections are not filtered out
-        results = run_sam3_inference(pil_image, prompt_text, threshold=0.1, mask_threshold=0.0)
+            pil_image = process_standard_image_to_pil(file_path, modality, window_type)
+        
+        # Run SAM 3 Inference
+        results = run_sam3_inference(
+            pil_image,
+            prompt_text,
+            threshold=DEFAULT_THRESHOLD,
+            mask_threshold=DEFAULT_MASK_THRESHOLD
+        )
         
         if results is None:
+            logger.warning("SAM 3 inference returned None")
             return None
         
-        # Draw Masks on Image - matching official implementation format
-        plt.figure(figsize=(10, 10))
-        plt.imshow(pil_image)
-        
+        # Extract and combine masks
         final_mask = None
         if 'masks' in results and results['masks'] is not None:
-            masks = results['masks']  # List of mask tensors from post_process_instance_segmentation
-            scores = results.get('scores', [])
-            
+            masks = results['masks']
             if len(masks) > 0:
-                # Combine all masks into one (or use first mask)
-                # Convert tensors to numpy and combine
-                mask_arrays = []
-                for mask in masks:
-                    if isinstance(mask, torch.Tensor):
-                        mask_np = mask.cpu().numpy()
-                    else:
-                        mask_np = np.array(mask)
-                    mask_arrays.append(mask_np)
-                
-                # Combine all masks
-                if len(mask_arrays) > 0:
-                    final_mask = np.any(mask_arrays, axis=0)
-                    plt.imshow(final_mask, alpha=0.5, cmap='spring')
-                else:
-                    print("⚠️ Warning: No valid masks found.")
+                final_mask = combine_masks(masks)
+                if final_mask is None:
+                    logger.warning("No valid masks found after combining")
             else:
-                print("⚠️ Warning: No masks in results.")
+                logger.warning("No masks in results")
         else:
-            print("⚠️ Warning: No masks in results.")
+            logger.warning("No masks in results")
         
-        plt.axis('off')
-        plt.title(f"Segmentation: {prompt_text}", fontsize=12, pad=10)
-        
-        output_file = tempfile.NamedTemporaryFile(delete=False, suffix='.png')
-        output_path = output_file.name
-        output_file.close()
-        
-        plt.savefig(output_path, bbox_inches='tight', pad_inches=0, dpi=100)
-        plt.close()
+        # Create output visualization
+        output_path = create_output_image(
+            pil_image,
+            final_mask,
+            prompt_text,
+            colormap=DEFAULT_COLORMAP,
+            transparency=DEFAULT_TRANSPARENCY
+        )
         
         if return_mask:
             return output_path, final_mask
         return output_path
         
     except pydicom.errors.InvalidDicomError as e:
-        print(f"❌ Error: Invalid DICOM file format. {e}")
+        logger.error(f"Invalid DICOM file format: {e}", exc_info=True)
         return None
     except Exception as e:
-        print(f"❌ Error processing image: {e}")
-        import traceback
-        traceback.print_exc()
+        logger.error(f"Error processing image: {e}", exc_info=True)
         return None
 
 def process_medical_image_enhanced(image_file, prompt_text, modality, window_type, 
@@ -532,21 +221,26 @@ def process_medical_image_enhanced(image_file, prompt_text, modality, window_typ
     Returns:
         Path to output image, and optionally the mask array
     """
-    if model is None or processor is None:
-        print("❌ Error: Model not loaded.")
+    if not is_model_loaded():
+        logger.error("Model not loaded")
         return None
     
     if image_file is None:
         return None
     
-    if not prompt_text or not prompt_text.strip():
-        prompt_text = "brain"
+    # Validate and sanitize prompt
+    is_valid, error, prompt_text = validate_prompt_text(prompt_text)
+    if not is_valid:
+        logger.error(f"Invalid prompt: {error}")
+        return None
     
     try:
-        file_path = image_file if isinstance(image_file, str) else str(image_file)
+        file_path = str(image_file)
         
-        if not os.path.exists(file_path):
-            print(f"❌ Error: File not found at {file_path}")
+        # Validate file
+        is_valid, error = validate_image_file(file_path)
+        if not is_valid:
+            logger.error(f"Invalid image file: {error}")
             return None
         
         # Detect file type
@@ -558,7 +252,7 @@ def process_medical_image_enhanced(image_file, prompt_text, modality, window_typ
             ds = pydicom.dcmread(file_path)
             
             if not hasattr(ds, 'pixel_array'):
-                print("❌ Error: DICOM file does not contain pixel data.")
+                logger.error("DICOM file does not contain pixel data")
                 return None
             
             raw = ds.pixel_array.astype(np.float32)
@@ -679,11 +373,11 @@ def process_medical_image_enhanced(image_file, prompt_text, modality, window_typ
                     final_mask = np.any(mask_arrays, axis=0)
                     plt.imshow(final_mask, alpha=transparency, cmap=colormap)
                 else:
-                    print("⚠️ Warning: No valid masks found.")
+                    logger.warning("No valid masks found")
             else:
-                print("⚠️ Warning: No masks in results.")
+                logger.warning("No masks in results")
         else:
-            print("⚠️ Warning: No masks in results.")
+            logger.warning("No masks in results")
         
         plt.axis('off')
         plt.title(f"Segmentation: {prompt_text}", fontsize=12, pad=10)
@@ -700,19 +394,27 @@ def process_medical_image_enhanced(image_file, prompt_text, modality, window_typ
         return output_path
         
     except pydicom.errors.InvalidDicomError as e:
-        print(f"❌ Error: Invalid DICOM file format. {e}")
+        logger.error(f"Invalid DICOM file format: {e}", exc_info=True)
         return None
     except Exception as e:
-        print(f"❌ Error processing image: {e}")
+        logger.error(f"Error processing image: {e}", exc_info=True)
         import traceback
         traceback.print_exc()
         return None
 
-def process_with_progress(image_file, prompt_text, modality, window_type, 
-                          brightness=1.0, contrast=1.0, colormap='spring', 
-                          transparency=0.5, progress=gr.Progress()):
+def process_with_progress(
+    image_file: Optional[str],
+    prompt_text: Optional[str],
+    modality: str,
+    window_type: str,
+    brightness: float = DEFAULT_BRIGHTNESS,
+    contrast: float = DEFAULT_CONTRAST,
+    colormap: str = DEFAULT_COLORMAP,
+    transparency: float = DEFAULT_TRANSPARENCY,
+    progress: Any = gr.Progress()
+) -> Tuple[Optional[str], str, str]:
     """Process with progress indicator."""
-    if model is None or processor is None:
+    if not is_model_loaded():
         return None, "❌ Error: Model not loaded.", ""
     
     if image_file is None:
@@ -747,7 +449,7 @@ def process_batch_enhanced(image_files, prompt_text, modality, window_type,
                           brightness=1.0, contrast=1.0, colormap='spring',
                           transparency=0.5, progress=gr.Progress()):
     """Process multiple images with enhanced features and create ZIP download."""
-    if model is None or processor is None:
+    if not is_model_loaded():
         return [], None, "❌ Error: Model not loaded."
     
     if not image_files:
@@ -800,7 +502,8 @@ def process_batch_enhanced(image_files, prompt_text, modality, window_type,
 # Global state for auto-play
 auto_play_state = {"running": False, "current_idx": 0}
 
-def calculate_roi_statistics(image_file, mask, modality):
+# calculate_roi_statistics is now imported from segmentation module
+def _calculate_roi_statistics_legacy(image_file, mask, modality):
     """Calculate ROI statistics from the segmented region.
     
     Returns:
@@ -892,31 +595,14 @@ def calculate_roi_statistics(image_file, mask, modality):
         return stats
         
     except Exception as e:
-        print(f"Error calculating ROI statistics: {e}")
+        logger.error(f"Error calculating ROI statistics: {e}")
         return {"error": str(e)}
 
-def format_roi_statistics(stats):
-    """Format ROI statistics as a readable string."""
-    if "error" in stats and stats.get("area_pixels", 0) == 0:
-        return f"⚠️ {stats.get('error', 'No statistics available')}"
-    
-    text = "📊 **ROI Statistics**\n\n"
-    text += f"**Area:** {stats['area_pixels']:,} pixels ({stats['area_percentage']:.2f}%)\n"
-    text += f"**Intensity:** {stats['mean_intensity']:.2f} ± {stats['std_intensity']:.2f}\n"
-    text += f"**Range:** [{stats['min_intensity']:.2f}, {stats['max_intensity']:.2f}]\n"
-    text += f"**Centroid:** ({stats['centroid'][0]:.1f}, {stats['centroid'][1]:.1f})\n"
-    text += f"**Bounding Box:** {stats['bounding_box']}\n"
-    text += f"**Components:** {stats.get('num_components', 1)}"
-    
-    if "mean_hu" in stats:
-        text += f"\n\n**CT (Hounsfield Units):**\n"
-        text += f"Mean HU: {stats['mean_hu']:.1f} ± {stats['std_hu']:.1f}"
-    
-    return text
+# format_roi_statistics is now imported from segmentation module
 
 def process_with_roi_stats(image_file, prompt_text, modality, window_type):
     """Process image and return both segmentation and ROI statistics."""
-    if model is None or processor is None:
+    if not is_model_loaded():
         return None, "❌ Error: Model not loaded.", ""
     
     if image_file is None:
@@ -939,7 +625,7 @@ def process_with_point_prompt(image_file, point_x, point_y, modality, window_typ
     Note: This simulates point-based prompting by using the point location
     as a seed for region-based segmentation.
     """
-    if model is None or processor is None:
+    if not is_model_loaded():
         return None, "❌ Error: Model not loaded."
     
     if image_file is None:
@@ -1029,14 +715,14 @@ def process_with_point_prompt(image_file, point_x, point_y, modality, window_typ
         return output_path, f"✅ Point-based segmentation at ({point_x}, {point_y})"
         
     except Exception as e:
-        print(f"Error in point prompt processing: {e}")
+        logger.error(f"Error in point prompt processing: {e}")
         import traceback
         traceback.print_exc()
         return None, f"❌ Error: {str(e)}"
 
 def process_with_box_prompt(image_file, x1, y1, x2, y2, modality, window_type, colormap='spring', transparency=0.5):
     """Process image with a bounding box prompt for segmentation."""
-    if model is None or processor is None:
+    if not is_model_loaded():
         return None, "❌ Error: Model not loaded."
     
     if image_file is None:
@@ -1123,14 +809,14 @@ def process_with_box_prompt(image_file, x1, y1, x2, y2, modality, window_type, c
         return output_path, f"✅ Box-based segmentation at [{x1}, {y1}, {x2}, {y2}]"
         
     except Exception as e:
-        print(f"Error in box prompt processing: {e}")
+        logger.error(f"Error in box prompt processing: {e}")
         import traceback
         traceback.print_exc()
         return None, f"❌ Error: {str(e)}"
 
 def process_multi_mask(image_file, prompt_text, modality, window_type, num_masks=3):
     """Process image and return multiple mask candidates with confidence scores."""
-    if model is None or processor is None:
+    if not is_model_loaded():
         return [], "❌ Error: Model not loaded.", ""
     
     if image_file is None:
@@ -1210,7 +896,7 @@ def process_multi_mask(image_file, prompt_text, modality, window_type, num_masks
         return results, status, info
         
     except Exception as e:
-        print(f"Error in multi-mask processing: {e}")
+        logger.error(f"Error in multi-mask processing: {e}")
         import traceback
         traceback.print_exc()
         return [], f"❌ Error: {str(e)}", ""
@@ -1246,7 +932,8 @@ def export_to_nifti(image_file, mask, output_name="segmentation"):
                     affine[0, 0] = float(pixel_spacing[0])
                     affine[1, 1] = float(pixel_spacing[1])
                     affine[2, 2] = float(slice_thickness)
-                except:
+                except Exception as e:
+                    logger.debug(f"Could not extract spacing from DICOM: {e}")
                     pass
         
         nifti_img = nib.Nifti1Image(mask_data, affine)
@@ -1261,7 +948,7 @@ def export_to_nifti(image_file, mask, output_name="segmentation"):
         return output_path, f"✅ Exported to NIFTI: {output_path}"
         
     except Exception as e:
-        print(f"Error exporting to NIFTI: {e}")
+        logger.error(f"Error exporting to NIFTI: {e}")
         return None, f"❌ Export failed: {str(e)}"
 
 def save_annotation(image_file, mask, prompt_text, modality, stats=None):
@@ -1309,7 +996,7 @@ def save_annotation(image_file, mask, prompt_text, modality, stats=None):
         return zip_path, f"✅ Annotation saved: {os.path.basename(zip_path)}"
         
     except Exception as e:
-        print(f"Error saving annotation: {e}")
+        logger.error(f"Error saving annotation: {e}")
         return None, f"❌ Save failed: {str(e)}"
 
 def load_annotation(annotation_file):
@@ -1347,7 +1034,7 @@ def load_annotation(annotation_file):
             return None, None, "⚠️ Invalid file format. Please upload a .zip annotation file."
             
     except Exception as e:
-        print(f"Error loading annotation: {e}")
+        logger.error(f"Error loading annotation: {e}")
         return None, None, f"❌ Load failed: {str(e)}"
 
 def visualize_loaded_annotation(image_file, annotation_file, colormap='spring', transparency=0.5):
@@ -1401,7 +1088,7 @@ def visualize_loaded_annotation(image_file, annotation_file, colormap='spring', 
         return output_path, info
         
     except Exception as e:
-        print(f"Error visualizing annotation: {e}")
+        logger.error(f"Error visualizing annotation: {e}")
         return None, f"❌ Visualization failed: {str(e)}"
 
 # Store last mask for export/save operations
@@ -1417,7 +1104,7 @@ def process_and_store_mask(image_file, prompt_text, modality, window_type):
         last_processed_mask["prompt"] = prompt_text
         last_processed_mask["modality"] = modality
         
-        # Calculate stats
+        # Calculate stats (using imported function from segmentation module)
         stats = calculate_roi_statistics(image_file, mask, modality)
         stats_text = format_roi_statistics(stats)
         
@@ -1471,29 +1158,7 @@ class ResizeLongestSide:
         boxes[..., 2:] = self.apply_coords(boxes[..., 2:], original_size)
         return boxes
 
-def generate_grid_points(image_size: tuple, points_per_side: int = 32) -> np.ndarray:
-    """
-    Generate a grid of points for automatic mask generation.
-    Inspired by SAM AMG (Automatic Mask Generator).
-    
-    Args:
-        image_size: (height, width) of the image
-        points_per_side: Number of points per side of the grid
-    
-    Returns:
-        Array of (x, y) point coordinates
-    """
-    h, w = image_size
-    
-    # Generate evenly spaced points
-    x_coords = np.linspace(0, w - 1, points_per_side)
-    y_coords = np.linspace(0, h - 1, points_per_side)
-    
-    # Create grid
-    xx, yy = np.meshgrid(x_coords, y_coords)
-    points = np.stack([xx.flatten(), yy.flatten()], axis=1)
-    
-    return points
+# generate_grid_points is now imported from segmentation module
 
 def automatic_mask_generator(image_file, modality, window_type, 
                              points_per_side=16, min_mask_area=100,
@@ -1504,7 +1169,7 @@ def automatic_mask_generator(image_file, modality, window_type,
     
     Inspired by SAM-Medical-Imaging's amg.py
     """
-    if model is None or processor is None:
+    if not is_model_loaded():
         return None, "❌ Error: Model not loaded.", ""
     
     if image_file is None:
@@ -1594,7 +1259,7 @@ def automatic_mask_generator(image_file, modality, window_type,
                             all_scores.append(mask_area)
                             
             except Exception as e:
-                print(f"Error with prompt '{prompt}': {e}")
+                logger.error(f"Error with prompt '{prompt}': {e}")
                 continue
         
         progress(0.85, desc="Combining masks...")
@@ -1661,7 +1326,7 @@ def automatic_mask_generator(image_file, modality, window_type,
         return output_path, f"✅ AMG Complete! Found {len(unique_masks)} regions.", info_text
         
     except Exception as e:
-        print(f"Error in AMG: {e}")
+        logger.error(f"Error in AMG: {e}")
         import traceback
         traceback.print_exc()
         return None, f"❌ Error: {str(e)}", ""
@@ -1675,7 +1340,7 @@ def process_with_advanced_transforms(image_file, prompt_text, modality, window_t
     - ResizeLongestSide: Maintains aspect ratio
     - CLAHE: Contrast Limited Adaptive Histogram Equalization (optional)
     """
-    if model is None or processor is None:
+    if not is_model_loaded():
         return None, "❌ Error: Model not loaded."
     
     if image_file is None:
@@ -1731,7 +1396,7 @@ def process_with_advanced_transforms(image_file, prompt_text, modality, window_t
                 enhanced = np.clip(enhanced * 30 + 128, 0, 255).astype(np.uint8)
                 img_uint8 = enhanced
             except Exception as e:
-                print(f"CLAHE enhancement failed: {e}")
+                logger.warning(f"CLAHE enhancement failed: {e}")
         
         # Apply ResizeLongestSide transform
         transform = ResizeLongestSide(target_size)
@@ -1805,7 +1470,7 @@ def process_with_advanced_transforms(image_file, prompt_text, modality, window_t
         return output_path, status
         
     except Exception as e:
-        print(f"Error in advanced transforms: {e}")
+        logger.error(f"Error in advanced transforms: {e}")
         import traceback
         traceback.print_exc()
         return None, f"❌ Error: {str(e)}"
@@ -1907,7 +1572,7 @@ def edge_based_segmentation(image_file, modality, window_type,
         return output_path, f"✅ Edge-based segmentation complete! Found {num_features} regions."
         
     except Exception as e:
-        print(f"Error in edge segmentation: {e}")
+        logger.error(f"Error in edge segmentation: {e}")
         import traceback
         traceback.print_exc()
         return None, f"❌ Error: {str(e)}"
@@ -1932,7 +1597,8 @@ def save_last_annotation():
     )
 
 # Create Gradio Interface
-demo_file_path = demo_dicom_path if demo_file_available and os.path.exists(demo_dicom_path) else None
+# Set demo_file_path after verifying file exists
+demo_file_path = DEMO_DICOM_PATH if demo_file_available and os.path.exists(DEMO_DICOM_PATH) else None
 
 def load_demo_file():
     """Load the demo DICOM file."""
@@ -1943,7 +1609,7 @@ def load_demo_file():
 
 def process_with_status(image_file, prompt_text, modality, window_type):
     """Wrapper function to update status during processing."""
-    if model is None or processor is None:
+    if not is_model_loaded():
         return None, "❌ Error: Model not loaded."
     
     if image_file is None:
@@ -1958,7 +1624,7 @@ def process_with_status(image_file, prompt_text, modality, window_type):
 
 def process_with_ground_truth(image_file, gt_mask_file, prompt_text, modality, window_type):
     """Process image and compare with ground truth segmentation mask."""
-    if model is None or processor is None:
+    if not is_model_loaded():
         return None, None, 0.0, 0.0, "❌ Error: Model not loaded."
     
     if image_file is None:
@@ -1984,7 +1650,7 @@ def process_with_ground_truth(image_file, gt_mask_file, prompt_text, modality, w
 
 def process_sequence(image_files, prompt_text, modality, window_type):
     """Process multiple images from the same subject and return gallery of results."""
-    if model is None or processor is None:
+    if not is_model_loaded():
         return [], "❌ Error: Model not loaded."
     
     if not image_files:
@@ -2018,117 +1684,10 @@ def process_sequence(image_files, prompt_text, modality, window_type):
     else:
         return [], "❌ No images were processed successfully. Check console for error details."
 
-# Store processed results for interactive viewer
-processed_results_cache = {}
+# Store processed results for interactive viewer (now using cache_manager)
+# processed_results_cache is imported from cache_manager
 
-def extract_subject_id(file_path):
-    """Extract subject/patient ID from file path.
-    
-    Common patterns:
-    - Folder name: /subject_001/image.png -> subject_001
-    - Filename prefix: subject_001_slice_01.png -> subject_001
-    - Patient ID in filename: patient_123_slice_5.dcm -> patient_123
-    - Study UID in DICOM: extract from DICOM metadata
-    
-    Returns:
-        tuple: (subject_id, confidence_level, source)
-        confidence_level: 'high' (DICOM metadata), 'medium' (folder/filename pattern), 'low' (fallback)
-        source: 'dicom_patientid', 'dicom_study', 'folder', 'filename', 'fallback'
-    """
-    import re
-    
-    file_path = str(file_path)
-    filename = os.path.basename(file_path)
-    dir_path = os.path.dirname(file_path)
-    
-    # HIGHEST CONFIDENCE: DICOM metadata (most reliable)
-    if file_path.lower().endswith('.dcm'):
-        try:
-            ds = pydicom.dcmread(file_path, stop_before_pixels=True)
-            patient_id = getattr(ds, 'PatientID', None)
-            if patient_id and patient_id.strip():
-                return f"patient_{patient_id}", 'high', 'dicom_patientid'
-            
-            study_uid = getattr(ds, 'StudyInstanceUID', None)
-            if study_uid:
-                # Use full study UID as identifier (unique per study)
-                return f"study_{study_uid}", 'high', 'dicom_study'
-        except:
-            pass
-    
-    # MEDIUM CONFIDENCE: Folder name (common in medical datasets)
-    folder_name = os.path.basename(dir_path.rstrip('/'))
-    if folder_name and folder_name not in ['', '.', '..']:
-        # Check if folder name looks like a subject ID
-        if re.match(r'(subject|patient|sub|pat|case|id)[_-]?\d+', folder_name, re.I):
-            return folder_name, 'medium', 'folder'
-    
-    # MEDIUM CONFIDENCE: Filename pattern
-    patterns = [
-        (r'(subject|patient|sub|pat|case|id)[_-]?(\d+)', 'medium'),  # subject_001, patient_123
-        (r'([A-Z]{2,}\d+)', 'medium'),  # BR001, MR123, etc.
-    ]
-    
-    for pattern, confidence in patterns:
-        match = re.search(pattern, filename, re.I)
-        if match:
-            if len(match.groups()) > 1:
-                return f"{match.group(1)}_{match.group(2)}", confidence, 'filename'
-            else:
-                return match.group(1), confidence, 'filename'
-    
-    # LOW CONFIDENCE: Numeric pattern (could be slice number, not patient ID)
-    numeric_match = re.search(r'(\d{3,})', filename)
-    if numeric_match:
-        return numeric_match.group(1), 'low', 'filename_numeric'
-    
-    # LOWEST CONFIDENCE: Fallback to filename
-    base_name = os.path.splitext(filename)[0]
-    if len(base_name) > 0:
-        return base_name, 'low', 'fallback'
-    
-    return "unknown", 'low', 'unknown'
-
-def group_images_by_subject(image_files):
-    """Group image files by subject/patient ID.
-    
-    Returns:
-        dict: {subject_id: {'files': [...], 'confidence': 'high/medium/low', 'sources': set(...)}}
-    """
-    if not image_files:
-        return {}
-    
-    if isinstance(image_files, str):
-        image_files = [image_files]
-    
-    # Filter out None files
-    image_files = [f for f in image_files if f is not None]
-    
-    # Group by subject ID and track confidence
-    subject_groups = {}
-    for file_path in image_files:
-        subject_id, confidence, source = extract_subject_id(file_path)
-        
-        if subject_id not in subject_groups:
-            subject_groups[subject_id] = {
-                'files': [],
-                'confidence': confidence,
-                'sources': set([source])
-            }
-        
-        subject_groups[subject_id]['files'].append(file_path)
-        subject_groups[subject_id]['sources'].add(source)
-        
-        # Upgrade confidence if we find high-confidence source
-        if confidence == 'high' or (confidence == 'medium' and subject_groups[subject_id]['confidence'] == 'low'):
-            subject_groups[subject_id]['confidence'] = confidence
-    
-    # Sort files within each group (by filename)
-    for subject_id in subject_groups:
-        subject_groups[subject_id]['files'].sort()
-        subject_groups[subject_id]['sources'] = list(subject_groups[subject_id]['sources'])
-    
-    return subject_groups
+# extract_subject_id and group_images_by_subject are now imported from utils module
 
 def detect_subjects(image_files):
     """Detect and return subject groups from uploaded files."""
@@ -2174,7 +1733,7 @@ def detect_subjects(image_files):
 
 def process_slices_for_viewer(image_files, selected_subject, prompt_text, modality, window_type):
     """Process all slices for selected subject and cache results for interactive viewing."""
-    if model is None or processor is None:
+    if not is_model_loaded():
         return None, 0, "❌ Error: Model not loaded.", "No slices loaded", gr.Dropdown(choices=[], value=None), ""
     
     if not image_files:
@@ -3329,14 +2888,14 @@ with gr.Blocks() as demo:
 
 if __name__ == "__main__":
     # Verify model is loaded before launching
-    if model is None or processor is None:
-        print("⚠️ WARNING: SAM 3 model failed to load!")
-        print("⚠️ The app will start but segmentation features will not work.")
-        print("⚠️ Please check:")
-        print("   1. HF_TOKEN environment variable is set correctly")
-        print("   2. transformers>=4.45.0 is installed")
-        print("   3. Sufficient memory/GPU available")
+    if not is_model_loaded():
+        logger.warning("SAM 3 model failed to load!")
+        logger.warning("The app will start but segmentation features will not work.")
+        logger.warning("Please check:")
+        logger.warning("  1. HF_TOKEN environment variable is set correctly")
+        logger.warning("  2. transformers>=4.45.0 is installed")
+        logger.warning("  3. Sufficient memory/GPU available")
     else:
-        print("✅ SAM 3 model ready - app starting...")
+        logger.info("SAM 3 model ready - app starting...")
     
     demo.launch(server_name="0.0.0.0", server_port=7860)
