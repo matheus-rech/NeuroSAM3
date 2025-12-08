@@ -115,6 +115,19 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
         print("❌ Model not loaded - please check HF_TOKEN and model availability")
         raise ValueError("SAM 3 model not loaded. Please check that HF_TOKEN is set correctly and the model is accessible.")
     
+    def move_to_cpu(obj):
+        """Recursively move all tensors in a data structure to CPU."""
+        if isinstance(obj, torch.Tensor):
+            return obj.cpu()
+        elif isinstance(obj, dict):
+            return {k: move_to_cpu(v) for k, v in obj.items()}
+        elif isinstance(obj, list):
+            return [move_to_cpu(item) for item in obj]
+        elif isinstance(obj, tuple):
+            return tuple(move_to_cpu(item) for item in obj)
+        else:
+            return obj
+    
     try:
         # Determine device and move model to GPU if available (CUDA initialization happens here, inside @spaces.GPU)
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -144,20 +157,10 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
             target_sizes=inputs.get("original_sizes").tolist() if "original_sizes" in inputs else [pil_image.size[::-1]]
         )[0]  # Get first batch result
         
-        # CRITICAL: Move all tensors to CPU before returning to avoid CUDA init in main process
+        # CRITICAL: Move ALL tensors to CPU before returning to avoid CUDA init in main process
         # When results cross process boundary (GPU worker -> main), CUDA tensors trigger CUDA init
-        if results is not None and 'masks' in results:
-            # Move masks to CPU
-            if isinstance(results['masks'], list):
-                results['masks'] = [mask.cpu() if isinstance(mask, torch.Tensor) else mask for mask in results['masks']]
-            elif isinstance(results['masks'], torch.Tensor):
-                results['masks'] = results['masks'].cpu()
-            
-            # Move scores to CPU if present
-            if 'scores' in results and isinstance(results['scores'], torch.Tensor):
-                results['scores'] = results['scores'].cpu()
-            elif 'scores' in results and isinstance(results['scores'], list):
-                results['scores'] = [score.cpu() if isinstance(score, torch.Tensor) else score for score in results['scores']]
+        # Use recursive function to ensure we catch all tensors in nested structures
+        results = move_to_cpu(results)
         
         # Move model back to CPU to free GPU memory (important for Spaces)
         model.to("cpu")
