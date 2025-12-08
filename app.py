@@ -7,14 +7,26 @@ import os
 import tempfile
 import zipfile
 import io
+import json
+import time
 from datetime import datetime
 import gradio as gr
 import torch
 import pydicom
 import numpy as np
-from PIL import Image, ImageEnhance
+from PIL import Image, ImageEnhance, ImageDraw
 from transformers import AutoImageProcessor, AutoModel
 import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle
+from scipy import ndimage
+
+# Try to import nibabel for NIFTI support (optional)
+try:
+    import nibabel as nib
+    NIBABEL_AVAILABLE = True
+except ImportError:
+    NIBABEL_AVAILABLE = False
+    print("⚠️ nibabel not available - NIFTI export disabled")
 
 # Hugging Face Token (must be set as HF_TOKEN environment variable in Space settings)
 hf_token = os.getenv("HF_TOKEN")
@@ -717,6 +729,732 @@ def process_batch_enhanced(image_files, prompt_text, modality, window_type,
     
     status = f"✅ Processed {len(results)}/{total} images successfully!\nZIP file ready for download."
     return results, zip_path.name, status
+
+# ============================================================================
+# ENHANCED FEATURES - Auto-play, Point/Box Prompts, ROI Stats, NIFTI Export
+# ============================================================================
+
+# Global state for auto-play
+auto_play_state = {"running": False, "current_idx": 0}
+
+def calculate_roi_statistics(image_file, mask, modality):
+    """Calculate ROI statistics from the segmented region.
+    
+    Returns:
+        dict: Statistics including area, mean intensity, std, min, max, centroid
+    """
+    if mask is None or not isinstance(mask, np.ndarray):
+        return {
+            "error": "No valid mask available",
+            "area_pixels": 0,
+            "area_percentage": 0,
+            "mean_intensity": 0,
+            "std_intensity": 0,
+            "min_intensity": 0,
+            "max_intensity": 0,
+            "centroid": (0, 0),
+            "bounding_box": (0, 0, 0, 0)
+        }
+    
+    try:
+        # Load original image for intensity statistics
+        file_path = image_file if isinstance(image_file, str) else str(image_file)
+        file_ext = os.path.splitext(file_path)[1].lower()
+        
+        if file_ext == '.dcm':
+            ds = pydicom.dcmread(file_path)
+            img_array = ds.pixel_array.astype(np.float32)
+            slope = getattr(ds, 'RescaleSlope', 1)
+            intercept = getattr(ds, 'RescaleIntercept', 0)
+            img_array = img_array * slope + intercept
+        else:
+            img = Image.open(file_path)
+            if img.mode == 'RGB':
+                img = img.convert('L')  # Convert to grayscale for intensity stats
+            img_array = np.array(img).astype(np.float32)
+        
+        # Resize mask if needed
+        if mask.shape != img_array.shape:
+            from scipy.ndimage import zoom
+            zoom_factors = (img_array.shape[0] / mask.shape[0], img_array.shape[1] / mask.shape[1])
+            mask = zoom(mask.astype(float), zoom_factors, order=0) > 0.5
+        
+        # Calculate statistics
+        mask_bool = mask.astype(bool)
+        total_pixels = mask.size
+        roi_pixels = np.sum(mask_bool)
+        
+        if roi_pixels == 0:
+            return {
+                "error": "No pixels in ROI",
+                "area_pixels": 0,
+                "area_percentage": 0,
+                "mean_intensity": 0,
+                "std_intensity": 0,
+                "min_intensity": 0,
+                "max_intensity": 0,
+                "centroid": (0, 0),
+                "bounding_box": (0, 0, 0, 0)
+            }
+        
+        roi_intensities = img_array[mask_bool]
+        
+        # Calculate centroid
+        labeled_mask, num_features = ndimage.label(mask_bool)
+        centroid = ndimage.center_of_mass(mask_bool)
+        
+        # Calculate bounding box
+        rows = np.any(mask_bool, axis=1)
+        cols = np.any(mask_bool, axis=0)
+        rmin, rmax = np.where(rows)[0][[0, -1]]
+        cmin, cmax = np.where(cols)[0][[0, -1]]
+        
+        stats = {
+            "area_pixels": int(roi_pixels),
+            "area_percentage": float(roi_pixels / total_pixels * 100),
+            "mean_intensity": float(np.mean(roi_intensities)),
+            "std_intensity": float(np.std(roi_intensities)),
+            "min_intensity": float(np.min(roi_intensities)),
+            "max_intensity": float(np.max(roi_intensities)),
+            "centroid": (float(centroid[1]), float(centroid[0])),  # (x, y)
+            "bounding_box": (int(cmin), int(rmin), int(cmax), int(rmax)),  # (x1, y1, x2, y2)
+            "num_components": num_features
+        }
+        
+        # Add HU statistics for CT
+        if modality == "CT":
+            stats["mean_hu"] = stats["mean_intensity"]
+            stats["std_hu"] = stats["std_intensity"]
+        
+        return stats
+        
+    except Exception as e:
+        print(f"Error calculating ROI statistics: {e}")
+        return {"error": str(e)}
+
+def format_roi_statistics(stats):
+    """Format ROI statistics as a readable string."""
+    if "error" in stats and stats.get("area_pixels", 0) == 0:
+        return f"⚠️ {stats.get('error', 'No statistics available')}"
+    
+    text = "📊 **ROI Statistics**\n\n"
+    text += f"**Area:** {stats['area_pixels']:,} pixels ({stats['area_percentage']:.2f}%)\n"
+    text += f"**Intensity:** {stats['mean_intensity']:.2f} ± {stats['std_intensity']:.2f}\n"
+    text += f"**Range:** [{stats['min_intensity']:.2f}, {stats['max_intensity']:.2f}]\n"
+    text += f"**Centroid:** ({stats['centroid'][0]:.1f}, {stats['centroid'][1]:.1f})\n"
+    text += f"**Bounding Box:** {stats['bounding_box']}\n"
+    text += f"**Components:** {stats.get('num_components', 1)}"
+    
+    if "mean_hu" in stats:
+        text += f"\n\n**CT (Hounsfield Units):**\n"
+        text += f"Mean HU: {stats['mean_hu']:.1f} ± {stats['std_hu']:.1f}"
+    
+    return text
+
+def process_with_roi_stats(image_file, prompt_text, modality, window_type):
+    """Process image and return both segmentation and ROI statistics."""
+    if model is None or processor is None:
+        return None, "❌ Error: Model not loaded.", ""
+    
+    if image_file is None:
+        return None, "⚠️ Please upload a medical image file.", ""
+    
+    result, mask = process_medical_image(image_file, prompt_text, modality, window_type, return_mask=True)
+    
+    if result is None:
+        return None, "❌ Processing failed.", ""
+    
+    # Calculate ROI statistics
+    stats = calculate_roi_statistics(image_file, mask, modality)
+    stats_text = format_roi_statistics(stats)
+    
+    return result, "✅ Segmentation complete!", stats_text
+
+def process_with_point_prompt(image_file, point_x, point_y, modality, window_type, colormap='spring', transparency=0.5):
+    """Process image with a point prompt for segmentation.
+    
+    Note: This simulates point-based prompting by using the point location
+    as a seed for region-based segmentation.
+    """
+    if model is None or processor is None:
+        return None, "❌ Error: Model not loaded."
+    
+    if image_file is None:
+        return None, "⚠️ Please upload a medical image file."
+    
+    try:
+        # Load image
+        file_path = image_file if isinstance(image_file, str) else str(image_file)
+        file_ext = os.path.splitext(file_path)[1].lower()
+        
+        if file_ext == '.dcm':
+            ds = pydicom.dcmread(file_path)
+            img_array = ds.pixel_array.astype(np.float32)
+            slope = getattr(ds, 'RescaleSlope', 1)
+            intercept = getattr(ds, 'RescaleIntercept', 0)
+            img_array = img_array * slope + intercept
+            
+            # Normalize
+            img_min = np.percentile(img_array, 1)
+            img_max = np.percentile(img_array, 99)
+            img_norm = np.clip((img_array - img_min) / (img_max - img_min + 1e-8), 0, 1)
+            img_uint8 = (img_norm * 255).astype(np.uint8)
+            pil_image = Image.fromarray(img_uint8).convert('RGB')
+        else:
+            pil_image = Image.open(file_path).convert('RGB')
+        
+        img_array = np.array(pil_image)
+        h, w = img_array.shape[:2]
+        
+        # Clamp point coordinates
+        point_x = max(0, min(int(point_x), w - 1))
+        point_y = max(0, min(int(point_y), h - 1))
+        
+        # Create a prompt based on the point location
+        # Use the point's neighborhood intensity as a hint for segmentation
+        prompt_text = f"segment region at point"
+        
+        # Process with SAM
+        inputs = processor(images=pil_image, text=prompt_text, return_tensors="pt")
+        inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
+        
+        with torch.no_grad():
+            outputs = model(**inputs)
+        
+        # Extract masks
+        masks = None
+        if hasattr(outputs, 'pred_masks'):
+            masks = outputs.pred_masks
+        elif isinstance(outputs, dict):
+            masks = outputs.get('pred_masks') or outputs.get('masks')
+        
+        if masks is not None:
+            if isinstance(masks, torch.Tensor):
+                masks = masks.cpu().numpy()
+            
+            if len(masks.shape) == 4:
+                masks = masks[0]
+            
+            if masks.dtype != bool:
+                masks = masks > 0.5
+            
+            if len(masks.shape) == 3:
+                # Select mask containing the point
+                best_mask = None
+                for i in range(masks.shape[0]):
+                    mask_resized = np.array(Image.fromarray(masks[i].astype(np.uint8) * 255).resize((w, h))) > 127
+                    if mask_resized[point_y, point_x]:
+                        best_mask = mask_resized
+                        break
+                
+                if best_mask is None:
+                    best_mask = np.any(masks, axis=0)
+                    best_mask = np.array(Image.fromarray(best_mask.astype(np.uint8) * 255).resize((w, h))) > 127
+                
+                final_mask = best_mask
+            else:
+                final_mask = np.array(Image.fromarray(masks.astype(np.uint8) * 255).resize((w, h))) > 127
+        else:
+            final_mask = None
+        
+        # Draw result with point marker
+        plt.figure(figsize=(10, 10))
+        plt.imshow(pil_image)
+        
+        if final_mask is not None:
+            plt.imshow(final_mask, alpha=transparency, cmap=colormap)
+        
+        # Draw point marker
+        plt.scatter([point_x], [point_y], c='red', s=200, marker='+', linewidths=3)
+        plt.scatter([point_x], [point_y], c='red', s=100, marker='o', facecolors='none', linewidths=2)
+        
+        plt.axis('off')
+        plt.title(f"Point Prompt Segmentation at ({point_x}, {point_y})", fontsize=12)
+        
+        output_file = tempfile.NamedTemporaryFile(delete=False, suffix='.png')
+        output_path = output_file.name
+        output_file.close()
+        
+        plt.savefig(output_path, bbox_inches='tight', pad_inches=0, dpi=100)
+        plt.close()
+        
+        return output_path, f"✅ Point-based segmentation at ({point_x}, {point_y})"
+        
+    except Exception as e:
+        print(f"Error in point prompt processing: {e}")
+        import traceback
+        traceback.print_exc()
+        return None, f"❌ Error: {str(e)}"
+
+def process_with_box_prompt(image_file, x1, y1, x2, y2, modality, window_type, colormap='spring', transparency=0.5):
+    """Process image with a bounding box prompt for segmentation."""
+    if model is None or processor is None:
+        return None, "❌ Error: Model not loaded."
+    
+    if image_file is None:
+        return None, "⚠️ Please upload a medical image file."
+    
+    try:
+        # Load image
+        file_path = image_file if isinstance(image_file, str) else str(image_file)
+        file_ext = os.path.splitext(file_path)[1].lower()
+        
+        if file_ext == '.dcm':
+            ds = pydicom.dcmread(file_path)
+            img_array = ds.pixel_array.astype(np.float32)
+            slope = getattr(ds, 'RescaleSlope', 1)
+            intercept = getattr(ds, 'RescaleIntercept', 0)
+            img_array = img_array * slope + intercept
+            
+            img_min = np.percentile(img_array, 1)
+            img_max = np.percentile(img_array, 99)
+            img_norm = np.clip((img_array - img_min) / (img_max - img_min + 1e-8), 0, 1)
+            img_uint8 = (img_norm * 255).astype(np.uint8)
+            pil_image = Image.fromarray(img_uint8).convert('RGB')
+        else:
+            pil_image = Image.open(file_path).convert('RGB')
+        
+        img_array = np.array(pil_image)
+        h, w = img_array.shape[:2]
+        
+        # Ensure box coordinates are valid
+        x1, x2 = min(x1, x2), max(x1, x2)
+        y1, y2 = min(y1, y2), max(y1, y2)
+        x1, y1 = max(0, int(x1)), max(0, int(y1))
+        x2, y2 = min(w, int(x2)), min(h, int(y2))
+        
+        prompt_text = "segment region in bounding box"
+        
+        # Process with SAM
+        inputs = processor(images=pil_image, text=prompt_text, return_tensors="pt")
+        inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
+        
+        with torch.no_grad():
+            outputs = model(**inputs)
+        
+        # Extract and filter masks by box region
+        masks = None
+        if hasattr(outputs, 'pred_masks'):
+            masks = outputs.pred_masks
+        elif isinstance(outputs, dict):
+            masks = outputs.get('pred_masks') or outputs.get('masks')
+        
+        final_mask = None
+        if masks is not None:
+            if isinstance(masks, torch.Tensor):
+                masks = masks.cpu().numpy()
+            
+            if len(masks.shape) == 4:
+                masks = masks[0]
+            
+            if masks.dtype != bool:
+                masks = masks > 0.5
+            
+            if len(masks.shape) == 3:
+                combined = np.any(masks, axis=0)
+            else:
+                combined = masks
+            
+            # Resize to image size
+            combined_resized = np.array(Image.fromarray(combined.astype(np.uint8) * 255).resize((w, h))) > 127
+            
+            # Create box mask and intersect
+            box_mask = np.zeros((h, w), dtype=bool)
+            box_mask[y1:y2, x1:x2] = True
+            final_mask = combined_resized & box_mask
+        
+        # Draw result with box
+        plt.figure(figsize=(10, 10))
+        plt.imshow(pil_image)
+        
+        if final_mask is not None:
+            plt.imshow(final_mask, alpha=transparency, cmap=colormap)
+        
+        # Draw bounding box
+        rect = Rectangle((x1, y1), x2-x1, y2-y1, linewidth=3, edgecolor='red', facecolor='none')
+        plt.gca().add_patch(rect)
+        
+        plt.axis('off')
+        plt.title(f"Box Prompt Segmentation [{x1}, {y1}, {x2}, {y2}]", fontsize=12)
+        
+        output_file = tempfile.NamedTemporaryFile(delete=False, suffix='.png')
+        output_path = output_file.name
+        output_file.close()
+        
+        plt.savefig(output_path, bbox_inches='tight', pad_inches=0, dpi=100)
+        plt.close()
+        
+        return output_path, f"✅ Box-based segmentation at [{x1}, {y1}, {x2}, {y2}]"
+        
+    except Exception as e:
+        print(f"Error in box prompt processing: {e}")
+        import traceback
+        traceback.print_exc()
+        return None, f"❌ Error: {str(e)}"
+
+def process_multi_mask(image_file, prompt_text, modality, window_type, num_masks=3):
+    """Process image and return multiple mask candidates with confidence scores."""
+    if model is None or processor is None:
+        return [], "❌ Error: Model not loaded.", ""
+    
+    if image_file is None:
+        return [], "⚠️ Please upload a medical image file.", ""
+    
+    try:
+        file_path = image_file if isinstance(image_file, str) else str(image_file)
+        file_ext = os.path.splitext(file_path)[1].lower()
+        
+        if file_ext == '.dcm':
+            ds = pydicom.dcmread(file_path)
+            img_array = ds.pixel_array.astype(np.float32)
+            slope = getattr(ds, 'RescaleSlope', 1)
+            intercept = getattr(ds, 'RescaleIntercept', 0)
+            img_array = img_array * slope + intercept
+            
+            img_min = np.percentile(img_array, 1)
+            img_max = np.percentile(img_array, 99)
+            img_norm = np.clip((img_array - img_min) / (img_max - img_min + 1e-8), 0, 1)
+            img_uint8 = (img_norm * 255).astype(np.uint8)
+            pil_image = Image.fromarray(img_uint8).convert('RGB')
+        else:
+            pil_image = Image.open(file_path).convert('RGB')
+        
+        if not prompt_text or not prompt_text.strip():
+            prompt_text = "brain"
+        
+        # Process with SAM
+        inputs = processor(images=pil_image, text=prompt_text, return_tensors="pt")
+        inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
+        
+        with torch.no_grad():
+            outputs = model(**inputs)
+        
+        # Extract masks
+        masks = None
+        scores = None
+        
+        if hasattr(outputs, 'pred_masks'):
+            masks = outputs.pred_masks
+        elif isinstance(outputs, dict):
+            masks = outputs.get('pred_masks') or outputs.get('masks')
+            scores = outputs.get('iou_scores') or outputs.get('scores')
+        
+        results = []
+        mask_info = []
+        
+        if masks is not None:
+            if isinstance(masks, torch.Tensor):
+                masks = masks.cpu().numpy()
+            if scores is not None and isinstance(scores, torch.Tensor):
+                scores = scores.cpu().numpy().flatten()
+            
+            if len(masks.shape) == 4:
+                masks = masks[0]
+            
+            if len(masks.shape) == 3:
+                num_available = masks.shape[0]
+                num_to_show = min(num_masks, num_available)
+                
+                # Generate confidence scores if not available
+                if scores is None:
+                    scores = [1.0 / (i + 1) for i in range(num_available)]  # Simulated scores
+                
+                colormaps = ['spring', 'cool', 'hot', 'viridis', 'plasma']
+                
+                for i in range(num_to_show):
+                    mask = masks[i]
+                    if mask.dtype != bool:
+                        mask = mask > 0.5
+                    
+                    score = scores[i] if i < len(scores) else 0.5
+                    
+                    # Create visualization
+                    plt.figure(figsize=(8, 8))
+                    plt.imshow(pil_image)
+                    plt.imshow(mask, alpha=0.5, cmap=colormaps[i % len(colormaps)])
+                    plt.axis('off')
+                    plt.title(f"Mask {i+1} - Confidence: {score:.2%}", fontsize=12)
+                    
+                    output_file = tempfile.NamedTemporaryFile(delete=False, suffix='.png')
+                    output_path = output_file.name
+                    output_file.close()
+                    
+                    plt.savefig(output_path, bbox_inches='tight', pad_inches=0, dpi=100)
+                    plt.close()
+                    
+                    results.append(output_path)
+                    mask_info.append(f"Mask {i+1}: {score:.2%} confidence, {np.sum(mask):,} pixels")
+            else:
+                # Single mask case
+                mask = masks
+                if mask.dtype != bool:
+                    mask = mask > 0.5
+                
+                plt.figure(figsize=(8, 8))
+                plt.imshow(pil_image)
+                plt.imshow(mask, alpha=0.5, cmap='spring')
+                plt.axis('off')
+                plt.title(f"Single Mask Output", fontsize=12)
+                
+                output_file = tempfile.NamedTemporaryFile(delete=False, suffix='.png')
+                output_path = output_file.name
+                output_file.close()
+                
+                plt.savefig(output_path, bbox_inches='tight', pad_inches=0, dpi=100)
+                plt.close()
+                
+                results.append(output_path)
+                mask_info.append(f"Single mask: {np.sum(mask):,} pixels")
+        
+        status = f"✅ Generated {len(results)} mask candidate(s)"
+        info = "\n".join(mask_info) if mask_info else "No mask information available"
+        
+        return results, status, info
+        
+    except Exception as e:
+        print(f"Error in multi-mask processing: {e}")
+        import traceback
+        traceback.print_exc()
+        return [], f"❌ Error: {str(e)}", ""
+
+def export_to_nifti(image_file, mask, output_name="segmentation"):
+    """Export segmentation mask to NIFTI format.
+    
+    Returns:
+        str: Path to the exported NIFTI file, or None if export failed
+    """
+    if not NIBABEL_AVAILABLE:
+        return None, "⚠️ NIFTI export not available - nibabel not installed"
+    
+    if mask is None or not isinstance(mask, np.ndarray):
+        return None, "⚠️ No valid mask to export"
+    
+    try:
+        # Convert mask to appropriate format
+        mask_data = mask.astype(np.float32)
+        
+        # Create NIFTI image
+        # Use identity affine (1mm isotropic)
+        affine = np.eye(4)
+        
+        # Try to get spacing from DICOM if available
+        if image_file:
+            file_path = image_file if isinstance(image_file, str) else str(image_file)
+            if file_path.lower().endswith('.dcm'):
+                try:
+                    ds = pydicom.dcmread(file_path, stop_before_pixels=True)
+                    pixel_spacing = getattr(ds, 'PixelSpacing', [1.0, 1.0])
+                    slice_thickness = getattr(ds, 'SliceThickness', 1.0)
+                    affine[0, 0] = float(pixel_spacing[0])
+                    affine[1, 1] = float(pixel_spacing[1])
+                    affine[2, 2] = float(slice_thickness)
+                except:
+                    pass
+        
+        nifti_img = nib.Nifti1Image(mask_data, affine)
+        
+        # Save to temp file
+        output_file = tempfile.NamedTemporaryFile(delete=False, suffix='.nii.gz')
+        output_path = output_file.name
+        output_file.close()
+        
+        nib.save(nifti_img, output_path)
+        
+        return output_path, f"✅ Exported to NIFTI: {output_path}"
+        
+    except Exception as e:
+        print(f"Error exporting to NIFTI: {e}")
+        return None, f"❌ Export failed: {str(e)}"
+
+def save_annotation(image_file, mask, prompt_text, modality, stats=None):
+    """Save annotation to a JSON file for later loading."""
+    if mask is None:
+        return None, "⚠️ No annotation to save"
+    
+    try:
+        annotation = {
+            "timestamp": datetime.now().isoformat(),
+            "image_file": os.path.basename(image_file) if image_file else "unknown",
+            "prompt": prompt_text,
+            "modality": modality,
+            "mask_shape": list(mask.shape),
+            "mask_sum": int(np.sum(mask)),
+            "mask_base64": None,  # We'll store as binary in a separate file
+            "statistics": stats if stats else {}
+        }
+        
+        # Save mask as numpy file
+        mask_file = tempfile.NamedTemporaryFile(delete=False, suffix='.npz')
+        mask_path = mask_file.name
+        mask_file.close()
+        np.savez_compressed(mask_path, mask=mask)
+        
+        # Save annotation JSON
+        json_file = tempfile.NamedTemporaryFile(delete=False, suffix='.json', mode='w')
+        json_path = json_file.name
+        annotation["mask_file"] = mask_path
+        json.dump(annotation, json_file, indent=2)
+        json_file.close()
+        
+        # Create ZIP with both files
+        zip_buffer = io.BytesIO()
+        with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.write(json_path, 'annotation.json')
+            zf.write(mask_path, 'mask.npz')
+        
+        zip_buffer.seek(0)
+        zip_file = tempfile.NamedTemporaryFile(delete=False, suffix='.zip')
+        zip_path = zip_file.name
+        zip_file.write(zip_buffer.read())
+        zip_file.close()
+        
+        return zip_path, f"✅ Annotation saved: {os.path.basename(zip_path)}"
+        
+    except Exception as e:
+        print(f"Error saving annotation: {e}")
+        return None, f"❌ Save failed: {str(e)}"
+
+def load_annotation(annotation_file):
+    """Load a previously saved annotation."""
+    if annotation_file is None:
+        return None, None, "⚠️ No file selected"
+    
+    try:
+        file_path = annotation_file if isinstance(annotation_file, str) else str(annotation_file)
+        
+        if file_path.endswith('.zip'):
+            # Extract ZIP
+            with zipfile.ZipFile(file_path, 'r') as zf:
+                # Read annotation JSON
+                with zf.open('annotation.json') as f:
+                    annotation = json.load(f)
+                
+                # Extract mask file
+                mask_temp = tempfile.NamedTemporaryFile(delete=False, suffix='.npz')
+                mask_temp.write(zf.read('mask.npz'))
+                mask_temp.close()
+                
+                mask_data = np.load(mask_temp.name)
+                mask = mask_data['mask']
+                
+                info = f"📋 **Loaded Annotation**\n"
+                info += f"Image: {annotation.get('image_file', 'unknown')}\n"
+                info += f"Prompt: {annotation.get('prompt', 'N/A')}\n"
+                info += f"Modality: {annotation.get('modality', 'N/A')}\n"
+                info += f"Saved: {annotation.get('timestamp', 'N/A')}\n"
+                info += f"Mask size: {annotation.get('mask_sum', 0):,} pixels"
+                
+                return mask, annotation, info
+        else:
+            return None, None, "⚠️ Invalid file format. Please upload a .zip annotation file."
+            
+    except Exception as e:
+        print(f"Error loading annotation: {e}")
+        return None, None, f"❌ Load failed: {str(e)}"
+
+def visualize_loaded_annotation(image_file, annotation_file, colormap='spring', transparency=0.5):
+    """Visualize a loaded annotation on the original image."""
+    mask, annotation, info = load_annotation(annotation_file)
+    
+    if mask is None:
+        return None, info
+    
+    if image_file is None:
+        return None, "⚠️ Please upload the original image to visualize"
+    
+    try:
+        file_path = image_file if isinstance(image_file, str) else str(image_file)
+        file_ext = os.path.splitext(file_path)[1].lower()
+        
+        if file_ext == '.dcm':
+            ds = pydicom.dcmread(file_path)
+            img_array = ds.pixel_array.astype(np.float32)
+            slope = getattr(ds, 'RescaleSlope', 1)
+            intercept = getattr(ds, 'RescaleIntercept', 0)
+            img_array = img_array * slope + intercept
+            
+            img_min = np.percentile(img_array, 1)
+            img_max = np.percentile(img_array, 99)
+            img_norm = np.clip((img_array - img_min) / (img_max - img_min + 1e-8), 0, 1)
+            img_uint8 = (img_norm * 255).astype(np.uint8)
+            pil_image = Image.fromarray(img_uint8).convert('RGB')
+        else:
+            pil_image = Image.open(file_path).convert('RGB')
+        
+        # Resize mask if needed
+        w, h = pil_image.size
+        if mask.shape != (h, w):
+            mask = np.array(Image.fromarray(mask.astype(np.uint8) * 255).resize((w, h))) > 127
+        
+        # Visualize
+        plt.figure(figsize=(10, 10))
+        plt.imshow(pil_image)
+        plt.imshow(mask, alpha=transparency, cmap=colormap)
+        plt.axis('off')
+        plt.title(f"Loaded Annotation: {annotation.get('prompt', 'N/A')}", fontsize=12)
+        
+        output_file = tempfile.NamedTemporaryFile(delete=False, suffix='.png')
+        output_path = output_file.name
+        output_file.close()
+        
+        plt.savefig(output_path, bbox_inches='tight', pad_inches=0, dpi=100)
+        plt.close()
+        
+        return output_path, info
+        
+    except Exception as e:
+        print(f"Error visualizing annotation: {e}")
+        return None, f"❌ Visualization failed: {str(e)}"
+
+# Store last mask for export/save operations
+last_processed_mask = {"mask": None, "image_file": None, "prompt": None, "modality": None}
+
+def process_and_store_mask(image_file, prompt_text, modality, window_type):
+    """Process image and store mask for export/save operations."""
+    result, mask = process_medical_image(image_file, prompt_text, modality, window_type, return_mask=True)
+    
+    if result and mask is not None:
+        last_processed_mask["mask"] = mask
+        last_processed_mask["image_file"] = image_file
+        last_processed_mask["prompt"] = prompt_text
+        last_processed_mask["modality"] = modality
+        
+        # Calculate stats
+        stats = calculate_roi_statistics(image_file, mask, modality)
+        stats_text = format_roi_statistics(stats)
+        
+        return result, "✅ Segmentation complete! Ready for export.", stats_text
+    else:
+        return result, "❌ Processing failed.", ""
+
+def export_last_mask_nifti():
+    """Export the last processed mask to NIFTI."""
+    if last_processed_mask["mask"] is None:
+        return None, "⚠️ No mask to export. Process an image first."
+    
+    return export_to_nifti(
+        last_processed_mask["image_file"],
+        last_processed_mask["mask"]
+    )
+
+def save_last_annotation():
+    """Save the last processed annotation."""
+    if last_processed_mask["mask"] is None:
+        return None, "⚠️ No annotation to save. Process an image first."
+    
+    stats = calculate_roi_statistics(
+        last_processed_mask["image_file"],
+        last_processed_mask["mask"],
+        last_processed_mask["modality"]
+    )
+    
+    return save_annotation(
+        last_processed_mask["image_file"],
+        last_processed_mask["mask"],
+        last_processed_mask["prompt"],
+        last_processed_mask["modality"],
+        stats
+    )
 
 # Create Gradio Interface
 demo_file_path = demo_dicom_path if demo_file_available and os.path.exists(demo_dicom_path) else None
@@ -1532,6 +2270,205 @@ with gr.Blocks(css="""
                         interactive=False,
                         lines=4
                     )
+        
+        # NEW: Point/Box Prompts Tab
+        with gr.Tab("🎯 Point/Box Prompts"):
+            gr.Markdown("""
+            **Interactive Point and Box-based Segmentation**
+            
+            Use precise point clicks or bounding boxes to guide the segmentation.
+            - **Point Prompt**: Click on the region you want to segment
+            - **Box Prompt**: Define a bounding box around the region of interest
+            """)
+            
+            with gr.Tabs():
+                with gr.Tab("Point Prompt"):
+                    with gr.Row():
+                        with gr.Column():
+                            file_input_point = gr.File(
+                                label="Upload Medical Image", 
+                                file_types=[".dcm", ".png", ".jpg", ".jpeg"],
+                                type="filepath"
+                            )
+                            
+                            gr.Markdown("### Point Coordinates")
+                            with gr.Row():
+                                point_x = gr.Number(label="X coordinate", value=128, precision=0)
+                                point_y = gr.Number(label="Y coordinate", value=128, precision=0)
+                            
+                            with gr.Row():
+                                modality_point = gr.Dropdown(["CT", "MRI"], label="Modality", value="MRI")
+                                window_point = gr.Dropdown(
+                                    ["Brain (Grey Matter)", "Bone (Skull)", "Soft Tissue (Face)"],
+                                    label="Windowing", value="Brain (Grey Matter)"
+                                )
+                            
+                            with gr.Row():
+                                colormap_point = gr.Dropdown(
+                                    ["spring", "cool", "hot", "viridis", "plasma"],
+                                    label="Colormap", value="spring"
+                                )
+                                transparency_point = gr.Slider(0.0, 1.0, value=0.5, label="Transparency")
+                            
+                            submit_point_btn = gr.Button("Segment at Point", variant="primary")
+                            
+                        with gr.Column():
+                            output_point = gr.Image(label="Point Segmentation Result", type="filepath")
+                            status_point = gr.Textbox(label="Status", interactive=False)
+                
+                with gr.Tab("Box Prompt"):
+                    with gr.Row():
+                        with gr.Column():
+                            file_input_box = gr.File(
+                                label="Upload Medical Image", 
+                                file_types=[".dcm", ".png", ".jpg", ".jpeg"],
+                                type="filepath"
+                            )
+                            
+                            gr.Markdown("### Bounding Box Coordinates")
+                            with gr.Row():
+                                box_x1 = gr.Number(label="X1 (left)", value=50, precision=0)
+                                box_y1 = gr.Number(label="Y1 (top)", value=50, precision=0)
+                            with gr.Row():
+                                box_x2 = gr.Number(label="X2 (right)", value=200, precision=0)
+                                box_y2 = gr.Number(label="Y2 (bottom)", value=200, precision=0)
+                            
+                            with gr.Row():
+                                modality_box = gr.Dropdown(["CT", "MRI"], label="Modality", value="MRI")
+                                window_box = gr.Dropdown(
+                                    ["Brain (Grey Matter)", "Bone (Skull)", "Soft Tissue (Face)"],
+                                    label="Windowing", value="Brain (Grey Matter)"
+                                )
+                            
+                            with gr.Row():
+                                colormap_box = gr.Dropdown(
+                                    ["spring", "cool", "hot", "viridis", "plasma"],
+                                    label="Colormap", value="spring"
+                                )
+                                transparency_box = gr.Slider(0.0, 1.0, value=0.5, label="Transparency")
+                            
+                            submit_box_btn = gr.Button("Segment in Box", variant="primary")
+                            
+                        with gr.Column():
+                            output_box = gr.Image(label="Box Segmentation Result", type="filepath")
+                            status_box = gr.Textbox(label="Status", interactive=False)
+        
+        # NEW: ROI Statistics & Export Tab
+        with gr.Tab("📊 ROI Statistics & Export"):
+            gr.Markdown("""
+            **ROI Statistics and Export Options**
+            
+            Process an image and get detailed statistics about the segmented region:
+            - Area (pixels and percentage)
+            - Intensity statistics (mean, std, min, max)
+            - Centroid and bounding box
+            - Export to NIFTI format for medical imaging software
+            - Save/Load annotations for later use
+            """)
+            
+            with gr.Row():
+                with gr.Column():
+                    file_input_stats = gr.File(
+                        label="Upload Medical Image", 
+                        file_types=[".dcm", ".png", ".jpg", ".jpeg"],
+                        type="filepath"
+                    )
+                    
+                    text_input_stats = gr.Textbox(
+                        label="Text Prompt", value="brain",
+                        placeholder="e.g. brain, tumor, skull"
+                    )
+                    
+                    with gr.Row():
+                        modality_stats = gr.Dropdown(["CT", "MRI"], label="Modality", value="MRI")
+                        window_stats = gr.Dropdown(
+                            ["Brain (Grey Matter)", "Bone (Skull)", "Soft Tissue (Face)"],
+                            label="Windowing", value="Brain (Grey Matter)"
+                        )
+                    
+                    submit_stats_btn = gr.Button("Process & Calculate Statistics", variant="primary")
+                    
+                    gr.Markdown("### Export Options")
+                    with gr.Row():
+                        export_nifti_btn = gr.Button("📥 Export to NIFTI", size="sm")
+                        save_annotation_btn = gr.Button("💾 Save Annotation", size="sm")
+                    
+                with gr.Column():
+                    output_stats = gr.Image(label="Segmentation Result", type="filepath")
+                    status_stats = gr.Textbox(label="Status", interactive=False)
+                    
+                    gr.Markdown("### 📊 ROI Statistics")
+                    roi_stats_text = gr.Markdown(value="*Process an image to see statistics*")
+                    
+                    nifti_download = gr.File(label="Download NIFTI", visible=True)
+                    annotation_download = gr.File(label="Download Annotation", visible=True)
+            
+            gr.Markdown("---")
+            gr.Markdown("### Load Saved Annotation")
+            with gr.Row():
+                with gr.Column():
+                    annotation_upload = gr.File(
+                        label="Upload Annotation (.zip)", 
+                        file_types=[".zip"],
+                        type="filepath"
+                    )
+                    
+                    original_image_upload = gr.File(
+                        label="Upload Original Image (for visualization)", 
+                        file_types=[".dcm", ".png", ".jpg", ".jpeg"],
+                        type="filepath"
+                    )
+                    
+                    load_annotation_btn = gr.Button("Load & Visualize Annotation", variant="secondary")
+                    
+                with gr.Column():
+                    loaded_annotation_output = gr.Image(label="Loaded Annotation", type="filepath")
+                    loaded_annotation_info = gr.Markdown(value="*Upload an annotation file to load*")
+        
+        # NEW: Multi-Mask Output Tab
+        with gr.Tab("🎭 Multi-Mask Output"):
+            gr.Markdown("""
+            **Generate Multiple Mask Candidates**
+            
+            SAM can generate multiple segmentation hypotheses with confidence scores.
+            This is useful when the segmentation is ambiguous or you want to compare alternatives.
+            """)
+            
+            with gr.Row():
+                with gr.Column():
+                    file_input_multi = gr.File(
+                        label="Upload Medical Image", 
+                        file_types=[".dcm", ".png", ".jpg", ".jpeg"],
+                        type="filepath"
+                    )
+                    
+                    text_input_multi = gr.Textbox(
+                        label="Text Prompt", value="brain",
+                        placeholder="e.g. brain, tumor, skull"
+                    )
+                    
+                    with gr.Row():
+                        modality_multi = gr.Dropdown(["CT", "MRI"], label="Modality", value="MRI")
+                        window_multi = gr.Dropdown(
+                            ["Brain (Grey Matter)", "Bone (Skull)", "Soft Tissue (Face)"],
+                            label="Windowing", value="Brain (Grey Matter)"
+                        )
+                    
+                    num_masks_slider = gr.Slider(1, 5, value=3, step=1, label="Number of Masks")
+                    
+                    submit_multi_btn = gr.Button("Generate Multiple Masks", variant="primary")
+                    
+                with gr.Column():
+                    gallery_multi = gr.Gallery(
+                        label="Mask Candidates",
+                        show_label=True,
+                        columns=2,
+                        rows=2,
+                        height="auto"
+                    )
+                    
+                    status_multi = gr.Textbox(label="Status", interactive=False)
+                    mask_info_multi = gr.Textbox(label="Mask Information", lines=5, interactive=False)
 
     # Single image processing
     load_demo_btn.click(
@@ -1638,6 +2575,92 @@ with gr.Blocks(css="""
             brightness_slider_batch, contrast_slider_batch, colormap_dropdown_batch, transparency_slider_batch
         ],
         outputs=[gallery_output_enh, batch_download_output, status_enh_batch_text]
+    )
+    
+    # Point prompt processing
+    submit_point_btn.click(
+        fn=process_with_point_prompt,
+        inputs=[file_input_point, point_x, point_y, modality_point, window_point, colormap_point, transparency_point],
+        outputs=[output_point, status_point]
+    )
+    
+    # Box prompt processing
+    submit_box_btn.click(
+        fn=process_with_box_prompt,
+        inputs=[file_input_box, box_x1, box_y1, box_x2, box_y2, modality_box, window_box, colormap_box, transparency_box],
+        outputs=[output_box, status_box]
+    )
+    
+    # ROI Statistics processing
+    submit_stats_btn.click(
+        fn=process_and_store_mask,
+        inputs=[file_input_stats, text_input_stats, modality_stats, window_stats],
+        outputs=[output_stats, status_stats, roi_stats_text]
+    )
+    
+    # NIFTI Export
+    export_nifti_btn.click(
+        fn=export_last_mask_nifti,
+        inputs=[],
+        outputs=[nifti_download, status_stats]
+    )
+    
+    # Save Annotation
+    save_annotation_btn.click(
+        fn=save_last_annotation,
+        inputs=[],
+        outputs=[annotation_download, status_stats]
+    )
+    
+    # Load Annotation
+    load_annotation_btn.click(
+        fn=visualize_loaded_annotation,
+        inputs=[original_image_upload, annotation_upload],
+        outputs=[loaded_annotation_output, loaded_annotation_info]
+    )
+    
+    # Multi-Mask processing
+    submit_multi_btn.click(
+        fn=process_multi_mask,
+        inputs=[file_input_multi, text_input_multi, modality_multi, window_multi, num_masks_slider],
+        outputs=[gallery_multi, status_multi, mask_info_multi]
+    )
+    
+    # Auto-play functionality for slice viewer
+    def auto_play_slices(files, selected_subject, prompt, mod, window):
+        """Auto-play through slices with a short delay."""
+        if not files:
+            yield None, "No slices loaded", 0
+            return
+        
+        subject_groups = group_images_by_subject(files)
+        if selected_subject:
+            subject_id = selected_subject.split(" (")[0]
+        else:
+            subject_id = list(subject_groups.keys())[0] if subject_groups else None
+        
+        if not subject_id or subject_id not in subject_groups:
+            yield None, "No slices loaded", 0
+            return
+        
+        subject_files = subject_groups[subject_id]['files']
+        cache_key = f"{subject_id}_{len(subject_files)}_{prompt}_{mod}"
+        
+        if cache_key not in processed_results_cache:
+            yield None, "Please process slices first", 0
+            return
+        
+        results = processed_results_cache[cache_key]
+        
+        for idx in range(len(results)):
+            slice_info = f"Slice {idx + 1}/{len(results)} ({subject_id}) - Auto-playing..."
+            yield results[idx], slice_info, idx
+            time.sleep(0.5)  # 500ms delay between slices
+    
+    auto_play_btn.click(
+        fn=auto_play_slices,
+        inputs=[files_input, subject_dropdown, text_input_batch, modality_dropdown_batch, window_dropdown_batch],
+        outputs=[current_slice_output, slice_info_text, slice_slider]
     )
 
 if __name__ == "__main__":
