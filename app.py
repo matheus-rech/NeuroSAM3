@@ -93,67 +93,117 @@ except:
     except Exception as e:
         print(f"⚠️ Could not create demo file: {e}")
 
-def process_medical_image(dicom_file, prompt_text, modality, window_type):
-    """Process a DICOM medical image and perform segmentation using SAM 3."""
+def process_medical_image(image_file, prompt_text, modality, window_type):
+    """Process a DICOM or standard image file (PNG/JPG) and perform segmentation using SAM 3."""
     if model is None or processor is None:
         print("❌ Error: Model not loaded.")
         return None
     
-    if dicom_file is None:
+    if image_file is None:
         return None
     
     if not prompt_text or not prompt_text.strip():
         prompt_text = "brain"
     
     try:
-        dicom_path = dicom_file if isinstance(dicom_file, str) else str(dicom_file)
+        file_path = image_file if isinstance(image_file, str) else str(image_file)
         
-        if not os.path.exists(dicom_path):
-            print(f"❌ Error: DICOM file not found at {dicom_path}")
+        if not os.path.exists(file_path):
+            print(f"❌ Error: File not found at {file_path}")
             return None
         
-        ds = pydicom.dcmread(dicom_path)
+        # Detect file type
+        file_ext = os.path.splitext(file_path)[1].lower()
+        is_dicom = file_ext == '.dcm'
         
-        if not hasattr(ds, 'pixel_array'):
-            print("❌ Error: DICOM file does not contain pixel data.")
-            return None
-        
-        raw = ds.pixel_array.astype(np.float32)
-        slope = getattr(ds, 'RescaleSlope', 1)
-        intercept = getattr(ds, 'RescaleIntercept', 0)
-        img_hu = raw * slope + intercept
+        if is_dicom:
+            # Process DICOM file
+            ds = pydicom.dcmread(file_path)
+            
+            if not hasattr(ds, 'pixel_array'):
+                print("❌ Error: DICOM file does not contain pixel data.")
+                return None
+            
+            raw = ds.pixel_array.astype(np.float32)
+            slope = getattr(ds, 'RescaleSlope', 1)
+            intercept = getattr(ds, 'RescaleIntercept', 0)
+            img_hu = raw * slope + intercept
 
-        # Apply Windowing
-        if modality == "CT":
-            if window_type == "Brain (Grey Matter)":
-                level, width = 40, 80
-            elif window_type == "Bone (Skull)":
-                level, width = 500, 2000
-            else:
-                level, width = 40, 400
-            img_min = level - (width / 2)
-            img_max = level + (width / 2)
-        else:  # MRI
-            img_min = np.percentile(img_hu, 1)
-            img_max = np.percentile(img_hu, 99)
+            # Apply Windowing
+            if modality == "CT":
+                if window_type == "Brain (Grey Matter)":
+                    level, width = 40, 80
+                elif window_type == "Bone (Skull)":
+                    level, width = 500, 2000
+                else:
+                    level, width = 40, 400
+                img_min = level - (width / 2)
+                img_max = level + (width / 2)
+            else:  # MRI
+                img_min = np.percentile(img_hu, 1)
+                img_max = np.percentile(img_hu, 99)
 
-        img_range = img_max - img_min
-        if img_range <= 0:
-            img_min = np.min(img_hu)
-            img_max = np.max(img_hu)
             img_range = img_max - img_min
             if img_range <= 0:
-                return None
+                img_min = np.min(img_hu)
+                img_max = np.max(img_hu)
+                img_range = img_max - img_min
+                if img_range <= 0:
+                    return None
 
-        img_windowed = (img_hu - img_min) / img_range
-        img_windowed = np.clip(img_windowed, 0, 1)
-        
-        img_uint8 = (img_windowed * 255).astype(np.uint8)
-        
-        if len(img_uint8.shape) == 2:
-            pil_image = Image.fromarray(img_uint8).convert('RGB')
+            img_windowed = (img_hu - img_min) / img_range
+            img_windowed = np.clip(img_windowed, 0, 1)
+            
+            img_uint8 = (img_windowed * 255).astype(np.uint8)
+            
+            if len(img_uint8.shape) == 2:
+                pil_image = Image.fromarray(img_uint8).convert('RGB')
+            else:
+                pil_image = Image.fromarray(img_uint8)
         else:
-            pil_image = Image.fromarray(img_uint8)
+            # Process standard image file (PNG, JPG, etc.)
+            pil_image = Image.open(file_path)
+            
+            # Convert to RGB if needed
+            if pil_image.mode != 'RGB':
+                pil_image = pil_image.convert('RGB')
+            
+            # Convert to numpy for normalization
+            img_array = np.array(pil_image)
+            
+            # Handle grayscale images
+            if len(img_array.shape) == 2:
+                img_array = np.stack([img_array] * 3, axis=-1)
+            
+            # Normalize image (percentile-based for MRI-like processing)
+            img_float = img_array.astype(np.float32)
+            if modality == "CT":
+                # For CT-like processing, use windowing
+                if window_type == "Brain (Grey Matter)":
+                    level, width = 40, 80
+                elif window_type == "Bone (Skull)":
+                    level, width = 500, 2000
+                else:
+                    level, width = 40, 400
+                img_min = level - (width / 2)
+                img_max = level + (width / 2)
+            else:  # MRI - use percentile normalization
+                img_min = np.percentile(img_float, 1)
+                img_max = np.percentile(img_float, 99)
+            
+            img_range = img_max - img_min
+            if img_range <= 0:
+                img_min = np.min(img_float)
+                img_max = np.max(img_float)
+                img_range = img_max - img_min
+                if img_range <= 0:
+                    return None
+            
+            img_normalized = (img_float - img_min) / img_range
+            img_normalized = np.clip(img_normalized, 0, 1)
+            img_uint8 = (img_normalized * 255).astype(np.uint8)
+            
+            pil_image = Image.fromarray(img_uint8.astype(np.uint8))
 
         # Run SAM 3 Inference
         try:
@@ -195,6 +245,9 @@ def process_medical_image(dicom_file, prompt_text, modality, window_type):
         
         return output_path
         
+    except pydicom.errors.InvalidDicomError as e:
+        print(f"❌ Error: Invalid DICOM file format. {e}")
+        return None
     except Exception as e:
         print(f"❌ Error processing image: {e}")
         import traceback
@@ -209,7 +262,7 @@ def load_demo_file():
     if demo_file_path and os.path.exists(demo_file_path):
         return demo_file_path, f"✅ Demo file loaded: {demo_file_path}\nReady to segment!"
     else:
-        return None, "⚠️ Demo file not found. Please upload a DICOM file."
+        return None, "⚠️ Demo file not found. Please upload a medical image file (DICOM, PNG, or JPG)."
 
 def process_with_status(dicom_file, prompt_text, modality, window_type):
     """Wrapper function to update status during processing."""
@@ -217,7 +270,7 @@ def process_with_status(dicom_file, prompt_text, modality, window_type):
         return None, "❌ Error: Model not loaded."
     
     if dicom_file is None:
-        return None, "⚠️ Please upload a DICOM file or load the demo file."
+        return None, "⚠️ Please upload a medical image file (DICOM, PNG, or JPG) or load the demo file."
     
     result = process_medical_image(dicom_file, prompt_text, modality, window_type)
     
@@ -234,22 +287,28 @@ with gr.Blocks() as demo:
         demo_info = f"\n\n**📁 Demo File Available:** A sample DICOM file is ready: `{demo_file_path}`\nClick 'Load Demo File' button below to use it!"
     
     gr.Markdown(f"""
-    Upload a DICOM file (CT or MRI) and type what you want to find (e.g., 'brain', 'skull', 'eyes').
+    Upload a medical image (DICOM .dcm, PNG, or JPG) and type what you want to find (e.g., 'brain', 'tumor', 'skull').
     {demo_info}
     
     **Instructions:**
-    1. Upload a DICOM (.dcm) file (or click 'Load Demo File' if available)
+    1. Upload a medical image file:
+       - DICOM (.dcm) files for CT or MRI scans
+       - PNG/JPG files (e.g., from Kaggle datasets like brain MRI images)
     2. Enter a text prompt describing what to segment
     3. Select the imaging modality (CT or MRI)
     4. Choose the windowing strategy (for CT images)
     5. Click "Segment Structure" to process
+    
+    **Supported Formats:**
+    - DICOM (.dcm) - Standard medical imaging format
+    - PNG/JPG - Standard image formats (works with Kaggle brain MRI datasets)
     """)
     
     with gr.Row():
         with gr.Column():
             file_input = gr.File(
-                label="Upload DICOM (.dcm)", 
-                file_types=[".dcm"],
+                label="Upload Medical Image (DICOM .dcm, PNG, JPG)", 
+                file_types=[".dcm", ".png", ".jpg", ".jpeg"],
                 type="filepath",
                 value=demo_file_path
             )
@@ -293,7 +352,7 @@ with gr.Blocks() as demo:
             gr.Markdown("### Status")
             status_text = gr.Textbox(
                 label="Processing Status",
-                value="Ready. Upload a DICOM file to begin.",
+                value="Ready. Upload a medical image file (DICOM, PNG, or JPG) to begin.",
                 interactive=False
             )
 
