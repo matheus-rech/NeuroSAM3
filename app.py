@@ -105,10 +105,10 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.1, mask_threshold=0.0
     Args:
         pil_image: PIL Image to segment
         prompt_text: Text prompt for segmentation (e.g., "brain", "tumor", "skull")
-        threshold: Detection confidence threshold (default 0.1 for medical images).
+        threshold: Detection confidence threshold, range [0.0, 1.0] (default 0.1 for medical images).
                    Lower values (0.0-0.3) are more permissive and better for subtle features.
                    Higher values (0.5-1.0) require high confidence, may miss detections.
-        mask_threshold: Mask binarization threshold (default 0.0 for medical images).
+        mask_threshold: Mask binarization threshold, range [0.0, 1.0] (default 0.0 for medical images).
                        Lower values preserve more detail. Higher values create sharper masks.
                        Medical images often benefit from 0.0 to capture subtle boundaries.
     
