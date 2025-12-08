@@ -55,7 +55,8 @@ else:
 
 # Load SAM 3 Model
 print("🧠 Loading SAM 3 Model...")
-device = "cuda" if torch.cuda.is_available() else "cpu"
+# IMPORTANT: For HF Spaces with Stateless GPU, load model on CPU in main process
+# Model will be moved to GPU inside @spaces.GPU decorated functions
 model = None
 processor = None
 
@@ -73,15 +74,17 @@ else:
         processor = None
     else:
         try:
-            # Load model with proper dtype (float16 for GPU, float32 for CPU) - matching official implementation
+            # Load model on CPU to avoid CUDA initialization in main process (for HF Spaces Stateless GPU)
+            # Model will be moved to GPU inside @spaces.GPU decorated functions
             model = Sam3Model.from_pretrained(
                 SAM_MODEL_ID, 
-                torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+                torch_dtype=torch.float32,  # Load as float32 on CPU
                 token=hf_token
-            ).to(device)
+            )
             processor = Sam3Processor.from_pretrained(SAM_MODEL_ID, token=hf_token)
             model.eval()
-            print(f"✅ SAM 3 Model Loaded Successfully! ({SAM_MODEL_ID})")
+            print(f"✅ SAM 3 Model Loaded Successfully on CPU! ({SAM_MODEL_ID})")
+            print("💡 Model will be moved to GPU when inference is called")
         except Exception as e:
             print(f"⚠️ Failed to load SAM 3 model: {e}")
             print("Ensure you have:")
@@ -113,16 +116,25 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
         raise ValueError("SAM 3 model not loaded. Please check that HF_TOKEN is set correctly and the model is accessible.")
     
     try:
+        # Determine device and move model to GPU if available (CUDA initialization happens here, inside @spaces.GPU)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        
+        # Move model to device and set appropriate dtype
+        if device == "cuda":
+            model_on_device = model.to(device).to(torch.float16)
+        else:
+            model_on_device = model.to(device)
+        
         # Prepare inputs - matching official implementation
         inputs = processor(images=pil_image, text=prompt_text.strip(), return_tensors="pt").to(device)
         
         # Convert float32 inputs to model dtype (float16 for GPU) - matching official implementation
         for key in inputs:
             if isinstance(inputs[key], torch.Tensor) and inputs[key].dtype == torch.float32:
-                inputs[key] = inputs[key].to(model.dtype)
+                inputs[key] = inputs[key].to(model_on_device.dtype)
         
         with torch.no_grad():
-            outputs = model(**inputs)
+            outputs = model_on_device(**inputs)
         
         # Post-process using processor method - matching official implementation
         results = processor.post_process_instance_segmentation(
@@ -132,12 +144,20 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
             target_sizes=inputs.get("original_sizes").tolist() if "original_sizes" in inputs else [pil_image.size[::-1]]
         )[0]  # Get first batch result
         
+        # Move model back to CPU to free GPU memory (important for Spaces)
+        model.to("cpu")
+        
         return results
         
     except Exception as e:
         print(f"❌ Error during SAM 3 inference: {e}")
         import traceback
         traceback.print_exc()
+        # Make sure to move model back to CPU even on error
+        try:
+            model.to("cpu")
+        except:
+            pass
         return None
 
 # Create Sample DICOM File for Demo
