@@ -100,16 +100,25 @@ else:
 @spaces.GPU(duration=60)
 def run_sam3_inference(pil_image, prompt_text, threshold=0.1, mask_threshold=0.0):
     """
-    Run SAM 3 inference - matching official implementation from akhaliq/sam3.
+    Run SAM 3 inference - optimized for medical imaging.
     
     Args:
         pil_image: PIL Image to segment
-        prompt_text: Text prompt for segmentation
-        threshold: Detection threshold (higher = fewer detections, default 0.1 for medical images)
-        mask_threshold: Mask threshold (higher = sharper masks, default 0.0 for medical images)
+        prompt_text: Text prompt for segmentation (e.g., "brain", "tumor", "skull")
+        threshold: Detection confidence threshold (default 0.1 for medical images).
+                   Lower values (0.0-0.3) are more permissive and better for subtle features.
+                   Higher values (0.5-1.0) require high confidence, may miss detections.
+        mask_threshold: Mask binarization threshold (default 0.0 for medical images).
+                       Lower values preserve more detail. Higher values create sharper masks.
+                       Medical images often benefit from 0.0 to capture subtle boundaries.
     
     Returns:
         results dict with 'masks' and 'scores' as numpy arrays or lists, or None if failed
+    
+    Note:
+        Default thresholds (0.1, 0.0) are optimized for medical imaging where features
+        may be subtle or low-contrast. For natural images, higher thresholds (0.5, 0.5)
+        may be more appropriate.
     """
     if model is None or processor is None:
         print("❌ Model not loaded - please check HF_TOKEN and model availability")
