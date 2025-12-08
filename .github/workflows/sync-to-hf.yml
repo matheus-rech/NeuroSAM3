@@ -27,8 +27,8 @@ jobs:
       - name: Validate HF_TOKEN
         run: |
           if [ -z "${{ secrets.HF_TOKEN }}" ]; then
-            echo "::error::HF_TOKEN secret is not set. Please add it to repository secrets."
-            echo "::error::Go to: https://github.com/${{ github.repository }}/settings/secrets/actions"
+            echo "::error::HF_TOKEN secret is not set. Please add it to the 'copilot' environment secrets."
+            echo "::error::Go to: https://github.com/${{ github.repository }}/settings/environments"
             echo "::error::Create a Hugging Face token at: https://huggingface.co/settings/tokens"
             exit 1
           fi
@@ -62,7 +62,7 @@ jobs:
         run: |
           echo "Pushing to Hugging Face..."
           # Use --force-with-lease for safer force push that checks remote hasn't changed
-          if git push hf main --force-with-lease 2>&1 | tee push_output.log; then
+          if git push hf main --force-with-lease=main:hf/main 2>&1 | tee push_output.log; then
             echo "✓ Successfully pushed to Hugging Face"
           else
             echo "::error::Failed to push to Hugging Face"
