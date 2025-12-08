@@ -44,3 +44,6 @@ Thumbs.db
 # Setup scripts (keep these)
 !setup_github_sync.sh
 
+# Sample data (not relevant to NeuroSAM3)
+sample_data/
+
