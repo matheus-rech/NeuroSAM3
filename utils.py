@@ -185,8 +185,44 @@ def combine_masks(masks) -> Optional[np.ndarray]:
     
     # Combine all masks using logical OR
     try:
-        combined_mask = np.any(mask_arrays, axis=0)
-        return combined_mask
+        # Ensure all masks have the same shape and are 2D
+        # First, convert any 3D masks to 2D
+        mask_arrays_2d = []
+        for mask in mask_arrays:
+            if mask.ndim == 3:
+                # If 3D, take first channel or convert to grayscale
+                if mask.shape[0] == 3 or mask.shape[2] == 3:
+                    if mask.shape[0] == 3:
+                        mask = np.mean(mask, axis=0) > 0.5
+                    else:
+                        mask = np.mean(mask, axis=2) > 0.5
+                else:
+                    mask = mask[0] if mask.shape[0] < mask.shape[2] else mask[:, :, 0]
+            elif mask.ndim > 3:
+                mask = mask.squeeze()
+                if mask.ndim != 2:
+                    mask = mask.reshape(mask.shape[-2], mask.shape[-1])
+            
+            # Ensure boolean
+            if mask.dtype != bool:
+                mask = mask.astype(bool) if mask.max() <= 1 else (mask > mask.max() / 2)
+            
+            mask_arrays_2d.append(mask)
+        
+        # Resize masks to same shape if needed
+        if len(mask_arrays_2d) > 1:
+            target_shape = mask_arrays_2d[0].shape
+            for i in range(1, len(mask_arrays_2d)):
+                if mask_arrays_2d[i].shape != target_shape:
+                    from scipy.ndimage import zoom
+                    zoom_factors = (
+                        target_shape[0] / mask_arrays_2d[i].shape[0],
+                        target_shape[1] / mask_arrays_2d[i].shape[1]
+                    )
+                    mask_arrays_2d[i] = zoom(mask_arrays_2d[i].astype(float), zoom_factors, order=0) > 0.5
+        
+        combined_mask = np.any(mask_arrays_2d, axis=0)
+        return combined_mask.astype(bool)
     except Exception as e:
         logger.error(f"Error combining masks: {e}", exc_info=True)
         return None
@@ -205,7 +241,7 @@ def create_output_image(
     
     Args:
         pil_image: Base PIL image
-        mask: Optional mask array to overlay
+        mask: Optional mask array to overlay (2D or 3D)
         prompt_text: Prompt text for title
         colormap: Matplotlib colormap name
         transparency: Mask transparency (0.0-1.0)
@@ -218,6 +254,33 @@ def create_output_image(
     plt.imshow(pil_image)
     
     if mask is not None:
+        # Ensure mask is 2D for matplotlib imshow
+        if isinstance(mask, np.ndarray):
+            if mask.ndim == 3:
+                # If 3D, take first channel or convert to grayscale
+                if mask.shape[0] == 3 or mask.shape[2] == 3:
+                    # RGB-like format: convert to grayscale
+                    if mask.shape[0] == 3:
+                        # Shape is (3, H, W) - take mean across channels
+                        mask = np.mean(mask, axis=0)
+                    else:
+                        # Shape is (H, W, 3) - convert to grayscale
+                        mask = np.mean(mask, axis=2)
+                else:
+                    # Take first channel
+                    mask = mask[0] if mask.shape[0] < mask.shape[2] else mask[:, :, 0]
+            elif mask.ndim > 3:
+                # Flatten extra dimensions
+                mask = mask.squeeze()
+                if mask.ndim != 2:
+                    logger.warning(f"Mask has {mask.ndim} dimensions, expected 2D. Flattening...")
+                    mask = mask.reshape(mask.shape[-2], mask.shape[-1])
+            
+            # Ensure mask is boolean or binary (0-1 range)
+            if mask.dtype != bool:
+                # Convert to boolean if not already
+                mask = mask.astype(bool) if mask.max() <= 1 else (mask > mask.max() / 2)
+        
         plt.imshow(mask, alpha=transparency, cmap=colormap)
     
     plt.axis('off')
