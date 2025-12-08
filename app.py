@@ -10,7 +10,7 @@ import torch
 import pydicom
 import numpy as np
 from PIL import Image
-from transformers import Sam3Processor, Sam3Model
+from transformers import AutoImageProcessor, AutoModel
 import matplotlib.pyplot as plt
 
 # Hugging Face Token (must be set as HF_TOKEN environment variable in Space settings)
@@ -32,13 +32,18 @@ model = None
 processor = None
 
 try:
-    model = Sam3Model.from_pretrained("facebook/sam3", token=hf_token).to(device)
-    processor = Sam3Processor.from_pretrained("facebook/sam3", token=hf_token)
+    processor = AutoImageProcessor.from_pretrained("facebook/sam3", token=hf_token)
+    model = AutoModel.from_pretrained("facebook/sam3", token=hf_token)
+    model = model.to(device)
     model.eval()
     print("✅ Model Loaded Successfully!")
 except Exception as e:
     print(f"⚠️ Model Load Warning: {e}")
-    print("Ensure you have the correct HuggingFace model name/identifier and access permissions.")
+    print("Ensure you have:")
+    print("  1. The correct HuggingFace model name/identifier")
+    print("  2. Access permissions for the SAM 3 model")
+    print("  3. Valid Hugging Face token")
+    print("  4. Latest transformers version (>=4.45.0)")
 
 # Create Sample DICOM File for Demo
 demo_dicom_path = "demo_brain_mri.dcm"
@@ -272,16 +277,63 @@ def process_medical_image(image_file, prompt_text, modality, window_type, return
 
         # Run SAM 3 Inference
         try:
-            inputs = processor(images=pil_image, text=prompt_text, return_tensors="pt").to(device)
+            # Prepare inputs
+            inputs = processor(images=pil_image, text=prompt_text, return_tensors="pt")
+            # Move inputs to device
+            inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
             
             with torch.no_grad():
                 outputs = model(**inputs)
-
-            results = processor.post_process_instance_segmentation(
-                outputs, threshold=0.4, target_sizes=[pil_image.size[::-1]]
-            )[0]
+            
+            # Extract masks from outputs - handle different output formats
+            masks = None
+            if hasattr(outputs, 'pred_masks'):
+                masks = outputs.pred_masks
+            elif isinstance(outputs, dict):
+                # Try common mask keys
+                masks = outputs.get('pred_masks') or outputs.get('masks') or outputs.get('segmentation_masks')
+                if masks is None and len(outputs) > 0:
+                    # Get first tensor value if no standard key found
+                    first_value = list(outputs.values())[0]
+                    if isinstance(first_value, torch.Tensor) and len(first_value.shape) >= 2:
+                        masks = first_value
+            elif isinstance(outputs, (list, tuple)) and len(outputs) > 0:
+                masks = outputs[0]
+            else:
+                masks = outputs
+            
+            # Convert to numpy and process
+            if masks is not None:
+                if isinstance(masks, torch.Tensor):
+                    masks = masks.cpu().numpy()
+                
+                # Handle batch dimension if present
+                if len(masks.shape) == 4:  # [batch, num_masks, H, W]
+                    masks = masks[0]  # Take first batch
+                elif len(masks.shape) == 3:  # [num_masks, H, W] or [H, W, channels]
+                    if masks.shape[0] < masks.shape[-1]:  # Likely [num_masks, H, W]
+                        masks = masks  # Keep as is
+                    else:  # Likely [H, W, channels]
+                        masks = masks[..., 0] if masks.shape[-1] == 1 else masks
+                
+                # Ensure boolean mask - threshold if needed
+                if masks.dtype != bool:
+                    if len(masks.shape) == 3:  # Multiple masks
+                        masks = masks > 0.5
+                        # Combine all masks into one
+                        masks = np.any(masks, axis=0)
+                    else:  # Single mask
+                        masks = masks > 0.5
+                
+                results = {'masks': masks}
+            else:
+                print("⚠️ Warning: No masks found in model output")
+                results = {'masks': None}
+                
         except Exception as e:
             print(f"❌ Error during model inference: {e}")
+            import traceback
+            traceback.print_exc()
             return None
         
         # Draw Masks on Image
@@ -290,12 +342,23 @@ def process_medical_image(image_file, prompt_text, modality, window_type, return
         
         final_mask = None
         if 'masks' in results and results['masks'] is not None:
-            masks = results['masks'].cpu().numpy()
-            if len(masks) > 0:
-                final_mask = np.any(masks, axis=0)
-                plt.imshow(final_mask, alpha=0.5, cmap='spring')
+            masks = results['masks']
+            # Handle different mask formats
+            if isinstance(masks, np.ndarray):
+                if len(masks.shape) == 3:  # Multiple masks [num_masks, H, W]
+                    final_mask = np.any(masks, axis=0)
+                elif len(masks.shape) == 2:  # Single mask [H, W]
+                    final_mask = masks
+                else:
+                    print(f"⚠️ Warning: Unexpected mask shape: {masks.shape}")
+                    final_mask = None
+                
+                if final_mask is not None:
+                    plt.imshow(final_mask, alpha=0.5, cmap='spring')
+                else:
+                    print("⚠️ Warning: Could not process mask format.")
             else:
-                print("⚠️ Warning: No masks found in segmentation results.")
+                print(f"⚠️ Warning: Masks is not a numpy array: {type(masks)}")
         else:
             print("⚠️ Warning: No masks in results.")
         
