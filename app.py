@@ -118,7 +118,9 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
     def move_to_cpu(obj):
         """Recursively move all tensors in a data structure to CPU."""
         if isinstance(obj, torch.Tensor):
-            return obj.cpu()
+            result = obj.cpu()
+            print(f"🔄 Moved tensor to CPU: shape={result.shape}, dtype={result.dtype}, device={result.device}")
+            return result
         elif isinstance(obj, dict):
             return {k: move_to_cpu(v) for k, v in obj.items()}
         elif isinstance(obj, list):
@@ -131,12 +133,14 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
     try:
         # Determine device and move model to GPU if available (CUDA initialization happens here, inside @spaces.GPU)
         device = "cuda" if torch.cuda.is_available() else "cpu"
+        print(f"🔧 Using device: {device}")
         
         # Move model to device and set appropriate dtype
         # Note: For nn.Module, .to() modifies in-place and returns self
         # This is safe because @spaces.GPU ensures sequential execution (no concurrent access)
         dtype = torch.float16 if device == "cuda" else torch.float32
         model.to(device=device, dtype=dtype)
+        print(f"✅ Model moved to {device} with dtype {dtype}")
         
         # Prepare inputs - matching official implementation
         inputs = processor(images=pil_image, text=prompt_text.strip(), return_tensors="pt").to(device)
@@ -149,6 +153,8 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
         with torch.no_grad():
             outputs = model(**inputs)
         
+        print(f"🧠 Inference complete, processing results...")
+        
         # Post-process using processor method - matching official implementation
         results = processor.post_process_instance_segmentation(
             outputs,
@@ -157,13 +163,29 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
             target_sizes=inputs.get("original_sizes").tolist() if "original_sizes" in inputs else [pil_image.size[::-1]]
         )[0]  # Get first batch result
         
+        print(f"📊 Results type: {type(results)}")
+        if isinstance(results, dict):
+            print(f"📊 Results keys: {results.keys()}")
+            for key, value in results.items():
+                print(f"  - {key}: type={type(value)}, is_tensor={isinstance(value, torch.Tensor)}")
+                if isinstance(value, torch.Tensor):
+                    print(f"    tensor device={value.device}, shape={value.shape}")
+                elif isinstance(value, list) and len(value) > 0:
+                    print(f"    list length={len(value)}, first item type={type(value[0])}")
+                    if isinstance(value[0], torch.Tensor):
+                        print(f"    first tensor device={value[0].device}")
+        
         # CRITICAL: Move ALL tensors to CPU before returning to avoid CUDA init in main process
         # When results cross process boundary (GPU worker -> main), CUDA tensors trigger CUDA init
         # Use recursive function to ensure we catch all tensors in nested structures
+        print(f"🔄 Moving all tensors to CPU...")
         results = move_to_cpu(results)
+        
+        print(f"✅ All tensors moved to CPU")
         
         # Move model back to CPU to free GPU memory (important for Spaces)
         model.to("cpu")
+        print(f"✅ Model moved back to CPU")
         
         return results
         
