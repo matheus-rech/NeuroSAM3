@@ -109,7 +109,7 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
         mask_threshold: Mask threshold (higher = sharper masks)
     
     Returns:
-        results dict with 'masks' and 'scores' keys, or None if failed
+        results dict with 'masks' and 'scores' keys (all on CPU), or None if failed
     """
     if model is None or processor is None:
         print("❌ Model not loaded - please check HF_TOKEN and model availability")
@@ -143,6 +143,21 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
             mask_threshold=mask_threshold,
             target_sizes=inputs.get("original_sizes").tolist() if "original_sizes" in inputs else [pil_image.size[::-1]]
         )[0]  # Get first batch result
+        
+        # CRITICAL: Move all tensors to CPU before returning to avoid CUDA init in main process
+        # When results cross process boundary (GPU worker -> main), CUDA tensors trigger CUDA init
+        if results is not None and 'masks' in results:
+            # Move masks to CPU
+            if isinstance(results['masks'], list):
+                results['masks'] = [mask.cpu() if isinstance(mask, torch.Tensor) else mask for mask in results['masks']]
+            elif isinstance(results['masks'], torch.Tensor):
+                results['masks'] = results['masks'].cpu()
+            
+            # Move scores to CPU if present
+            if 'scores' in results and isinstance(results['scores'], torch.Tensor):
+                results['scores'] = results['scores'].cpu()
+            elif 'scores' in results and isinstance(results['scores'], list):
+                results['scores'] = [score.cpu() if isinstance(score, torch.Tensor) else score for score in results['scores']]
         
         # Move model back to CPU to free GPU memory (important for Spaces)
         model.to("cpu")
