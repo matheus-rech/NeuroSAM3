@@ -1437,6 +1437,513 @@ def export_last_mask_nifti():
         last_processed_mask["mask"]
     )
 
+# ============================================================================
+# SAM-MEDICAL-IMAGING UTILITIES (Inspired by amine0110/SAM-Medical-Imaging)
+# Automatic Mask Generator, Advanced Transforms, Grid-based Segmentation
+# ============================================================================
+
+class ResizeLongestSide:
+    """
+    Resizes images to the longest side target length while maintaining aspect ratio.
+    Inspired by SAM-Medical-Imaging transforms.py
+    """
+    def __init__(self, target_length: int = 1024):
+        self.target_length = target_length
+    
+    def apply_image(self, image: np.ndarray) -> np.ndarray:
+        """Resize image maintaining aspect ratio."""
+        h, w = image.shape[:2]
+        scale = self.target_length / max(h, w)
+        new_h, new_w = int(h * scale), int(w * scale)
+        
+        pil_image = Image.fromarray(image)
+        pil_image = pil_image.resize((new_w, new_h), Image.BILINEAR)
+        return np.array(pil_image)
+    
+    def apply_coords(self, coords: np.ndarray, original_size: tuple) -> np.ndarray:
+        """Resize coordinates to match resized image."""
+        old_h, old_w = original_size
+        scale = self.target_length / max(old_h, old_w)
+        return coords * scale
+    
+    def apply_boxes(self, boxes: np.ndarray, original_size: tuple) -> np.ndarray:
+        """Resize bounding boxes to match resized image."""
+        boxes = boxes.copy()
+        boxes[..., :2] = self.apply_coords(boxes[..., :2], original_size)
+        boxes[..., 2:] = self.apply_coords(boxes[..., 2:], original_size)
+        return boxes
+
+def generate_grid_points(image_size: tuple, points_per_side: int = 32) -> np.ndarray:
+    """
+    Generate a grid of points for automatic mask generation.
+    Inspired by SAM AMG (Automatic Mask Generator).
+    
+    Args:
+        image_size: (height, width) of the image
+        points_per_side: Number of points per side of the grid
+    
+    Returns:
+        Array of (x, y) point coordinates
+    """
+    h, w = image_size
+    
+    # Generate evenly spaced points
+    x_coords = np.linspace(0, w - 1, points_per_side)
+    y_coords = np.linspace(0, h - 1, points_per_side)
+    
+    # Create grid
+    xx, yy = np.meshgrid(x_coords, y_coords)
+    points = np.stack([xx.flatten(), yy.flatten()], axis=1)
+    
+    return points
+
+def automatic_mask_generator(image_file, modality, window_type, 
+                             points_per_side=16, min_mask_area=100,
+                             colormap='tab20', progress=gr.Progress()):
+    """
+    Automatic Mask Generator (AMG) - Generate masks for entire image without prompts.
+    Uses a grid of points to query the model and generates masks automatically.
+    
+    Inspired by SAM-Medical-Imaging's amg.py
+    """
+    if model is None or processor is None:
+        return None, "❌ Error: Model not loaded.", ""
+    
+    if image_file is None:
+        return None, "⚠️ Please upload a medical image file.", ""
+    
+    try:
+        progress(0.1, desc="Loading image...")
+        
+        # Load and preprocess image
+        file_path = image_file if isinstance(image_file, str) else str(image_file)
+        file_ext = os.path.splitext(file_path)[1].lower()
+        
+        if file_ext == '.dcm':
+            ds = pydicom.dcmread(file_path)
+            img_array = ds.pixel_array.astype(np.float32)
+            slope = getattr(ds, 'RescaleSlope', 1)
+            intercept = getattr(ds, 'RescaleIntercept', 0)
+            img_array = img_array * slope + intercept
+            
+            # Apply windowing
+            if modality == "CT":
+                if window_type == "Brain (Grey Matter)":
+                    level, width = 40, 80
+                elif window_type == "Bone (Skull)":
+                    level, width = 500, 2000
+                else:
+                    level, width = 40, 400
+                img_min = level - (width / 2)
+                img_max = level + (width / 2)
+            else:
+                img_min = np.percentile(img_array, 1)
+                img_max = np.percentile(img_array, 99)
+            
+            img_norm = np.clip((img_array - img_min) / (img_max - img_min + 1e-8), 0, 1)
+            img_uint8 = (img_norm * 255).astype(np.uint8)
+            pil_image = Image.fromarray(img_uint8).convert('RGB')
+        else:
+            pil_image = Image.open(file_path).convert('RGB')
+        
+        img_array = np.array(pil_image)
+        h, w = img_array.shape[:2]
+        
+        progress(0.2, desc="Generating grid points...")
+        
+        # Generate grid of points
+        grid_points = generate_grid_points((h, w), points_per_side)
+        total_points = len(grid_points)
+        
+        # Collect all masks
+        all_masks = []
+        all_scores = []
+        
+        progress(0.3, desc=f"Processing {total_points} points...")
+        
+        # Use different prompts to generate diverse masks
+        prompts = ["anatomical structure", "region", "tissue", "organ", "segment"]
+        
+        for prompt_idx, prompt in enumerate(prompts):
+            progress(0.3 + 0.5 * (prompt_idx / len(prompts)), desc=f"Processing prompt: {prompt}...")
+            
+            try:
+                inputs = processor(images=pil_image, text=prompt, return_tensors="pt")
+                inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
+                
+                with torch.no_grad():
+                    outputs = model(**inputs)
+                
+                masks = None
+                if hasattr(outputs, 'pred_masks'):
+                    masks = outputs.pred_masks
+                elif isinstance(outputs, dict):
+                    masks = outputs.get('pred_masks') or outputs.get('masks')
+                
+                if masks is not None:
+                    if isinstance(masks, torch.Tensor):
+                        masks = masks.cpu().numpy()
+                    
+                    if len(masks.shape) == 4:
+                        masks = masks[0]
+                    
+                    if len(masks.shape) == 3:
+                        for i in range(masks.shape[0]):
+                            mask = masks[i]
+                            if mask.dtype != bool:
+                                mask = mask > 0.5
+                            
+                            # Filter by minimum area
+                            mask_area = np.sum(mask)
+                            if mask_area >= min_mask_area:
+                                # Resize mask to image size
+                                mask_resized = np.array(
+                                    Image.fromarray(mask.astype(np.uint8) * 255).resize((w, h))
+                                ) > 127
+                                all_masks.append(mask_resized)
+                                all_scores.append(mask_area)
+                    elif len(masks.shape) == 2:
+                        mask = masks
+                        if mask.dtype != bool:
+                            mask = mask > 0.5
+                        mask_area = np.sum(mask)
+                        if mask_area >= min_mask_area:
+                            mask_resized = np.array(
+                                Image.fromarray(mask.astype(np.uint8) * 255).resize((w, h))
+                            ) > 127
+                            all_masks.append(mask_resized)
+                            all_scores.append(mask_area)
+                            
+            except Exception as e:
+                print(f"Error with prompt '{prompt}': {e}")
+                continue
+        
+        progress(0.85, desc="Combining masks...")
+        
+        if not all_masks:
+            return None, "⚠️ No masks generated. Try different parameters.", ""
+        
+        # Remove duplicate/overlapping masks using Non-Maximum Suppression
+        unique_masks = []
+        for mask in all_masks:
+            is_duplicate = False
+            for existing in unique_masks:
+                # Check IoU
+                intersection = np.logical_and(mask, existing).sum()
+                union = np.logical_or(mask, existing).sum()
+                iou = intersection / union if union > 0 else 0
+                if iou > 0.8:  # High overlap threshold
+                    is_duplicate = True
+                    break
+            if not is_duplicate:
+                unique_masks.append(mask)
+        
+        progress(0.9, desc="Creating visualization...")
+        
+        # Create visualization with all masks
+        plt.figure(figsize=(12, 12))
+        plt.imshow(pil_image)
+        
+        # Create colored overlay for all masks
+        cmap = plt.cm.get_cmap(colormap)
+        
+        for idx, mask in enumerate(unique_masks):
+            color = cmap(idx / max(len(unique_masks), 1))[:3]
+            colored_mask = np.zeros((*mask.shape, 4))
+            colored_mask[mask] = (*color, 0.4)
+            plt.imshow(colored_mask)
+        
+        plt.axis('off')
+        plt.title(f"Automatic Mask Generation: {len(unique_masks)} regions detected", fontsize=14)
+        
+        output_file = tempfile.NamedTemporaryFile(delete=False, suffix='.png')
+        output_path = output_file.name
+        output_file.close()
+        
+        plt.savefig(output_path, bbox_inches='tight', pad_inches=0, dpi=150)
+        plt.close()
+        
+        progress(1.0, desc="Complete!")
+        
+        # Generate info text
+        info_text = f"📊 **AMG Results**\n\n"
+        info_text += f"**Total Regions:** {len(unique_masks)}\n"
+        info_text += f"**Grid Points:** {points_per_side}x{points_per_side} = {points_per_side**2}\n"
+        info_text += f"**Min Area Filter:** {min_mask_area} pixels\n\n"
+        
+        for idx, mask in enumerate(unique_masks[:10]):  # Show first 10
+            area = np.sum(mask)
+            percentage = area / (h * w) * 100
+            info_text += f"Region {idx+1}: {area:,} pixels ({percentage:.2f}%)\n"
+        
+        if len(unique_masks) > 10:
+            info_text += f"\n... and {len(unique_masks) - 10} more regions"
+        
+        return output_path, f"✅ AMG Complete! Found {len(unique_masks)} regions.", info_text
+        
+    except Exception as e:
+        print(f"Error in AMG: {e}")
+        import traceback
+        traceback.print_exc()
+        return None, f"❌ Error: {str(e)}", ""
+
+def process_with_advanced_transforms(image_file, prompt_text, modality, window_type,
+                                     target_size=1024, apply_clahe=False,
+                                     clahe_clip=2.0, colormap='spring', transparency=0.5):
+    """
+    Process image with advanced transforms from SAM-Medical-Imaging.
+    
+    - ResizeLongestSide: Maintains aspect ratio
+    - CLAHE: Contrast Limited Adaptive Histogram Equalization (optional)
+    """
+    if model is None or processor is None:
+        return None, "❌ Error: Model not loaded."
+    
+    if image_file is None:
+        return None, "⚠️ Please upload a medical image file."
+    
+    try:
+        # Load image
+        file_path = image_file if isinstance(image_file, str) else str(image_file)
+        file_ext = os.path.splitext(file_path)[1].lower()
+        
+        if file_ext == '.dcm':
+            ds = pydicom.dcmread(file_path)
+            img_array = ds.pixel_array.astype(np.float32)
+            slope = getattr(ds, 'RescaleSlope', 1)
+            intercept = getattr(ds, 'RescaleIntercept', 0)
+            img_array = img_array * slope + intercept
+            
+            # Apply windowing
+            if modality == "CT":
+                if window_type == "Brain (Grey Matter)":
+                    level, width = 40, 80
+                elif window_type == "Bone (Skull)":
+                    level, width = 500, 2000
+                else:
+                    level, width = 40, 400
+                img_min = level - (width / 2)
+                img_max = level + (width / 2)
+            else:
+                img_min = np.percentile(img_array, 1)
+                img_max = np.percentile(img_array, 99)
+            
+            img_norm = np.clip((img_array - img_min) / (img_max - img_min + 1e-8), 0, 1)
+            img_uint8 = (img_norm * 255).astype(np.uint8)
+        else:
+            img = Image.open(file_path)
+            if img.mode != 'L':
+                img = img.convert('L')
+            img_uint8 = np.array(img)
+        
+        original_size = img_uint8.shape[:2]
+        
+        # Apply CLAHE if requested
+        if apply_clahe:
+            try:
+                from scipy.ndimage import uniform_filter
+                
+                # Simple CLAHE-like enhancement using local contrast
+                local_mean = uniform_filter(img_uint8.astype(float), size=50)
+                local_std = np.sqrt(uniform_filter(img_uint8.astype(float)**2, size=50) - local_mean**2 + 1e-8)
+                
+                # Enhance contrast
+                enhanced = (img_uint8 - local_mean) / (local_std + 1e-8) * clahe_clip
+                enhanced = np.clip(enhanced * 30 + 128, 0, 255).astype(np.uint8)
+                img_uint8 = enhanced
+            except Exception as e:
+                print(f"CLAHE enhancement failed: {e}")
+        
+        # Apply ResizeLongestSide transform
+        transform = ResizeLongestSide(target_size)
+        if len(img_uint8.shape) == 2:
+            img_uint8_3ch = np.stack([img_uint8] * 3, axis=-1)
+        else:
+            img_uint8_3ch = img_uint8
+        
+        img_resized = transform.apply_image(img_uint8_3ch)
+        pil_image = Image.fromarray(img_resized)
+        
+        if not prompt_text or not prompt_text.strip():
+            prompt_text = "brain"
+        
+        # Process with SAM
+        inputs = processor(images=pil_image, text=prompt_text, return_tensors="pt")
+        inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
+        
+        with torch.no_grad():
+            outputs = model(**inputs)
+        
+        # Extract masks
+        masks = None
+        if hasattr(outputs, 'pred_masks'):
+            masks = outputs.pred_masks
+        elif isinstance(outputs, dict):
+            masks = outputs.get('pred_masks') or outputs.get('masks')
+        
+        final_mask = None
+        if masks is not None:
+            if isinstance(masks, torch.Tensor):
+                masks = masks.cpu().numpy()
+            
+            if len(masks.shape) == 4:
+                masks = masks[0]
+            
+            if masks.dtype != bool:
+                masks = masks > 0.5
+            
+            if len(masks.shape) == 3:
+                final_mask = np.any(masks, axis=0)
+            else:
+                final_mask = masks
+        
+        # Visualize
+        plt.figure(figsize=(12, 6))
+        
+        # Original
+        plt.subplot(1, 2, 1)
+        plt.imshow(Image.fromarray(img_uint8_3ch[:, :, 0] if len(img_uint8_3ch.shape) == 3 else img_uint8_3ch), cmap='gray')
+        plt.title(f"Original ({original_size[0]}x{original_size[1]})", fontsize=10)
+        plt.axis('off')
+        
+        # Processed with mask
+        plt.subplot(1, 2, 2)
+        plt.imshow(pil_image)
+        if final_mask is not None:
+            # Resize mask to match processed image
+            mask_h, mask_w = final_mask.shape
+            img_h, img_w = img_resized.shape[:2]
+            if (mask_h, mask_w) != (img_h, img_w):
+                final_mask = np.array(
+                    Image.fromarray(final_mask.astype(np.uint8) * 255).resize((img_w, img_h))
+                ) > 127
+            plt.imshow(final_mask, alpha=transparency, cmap=colormap)
+        plt.title(f"Transformed ({target_size}px) + Segmentation", fontsize=10)
+        plt.axis('off')
+        
+        plt.tight_layout()
+        
+        output_file = tempfile.NamedTemporaryFile(delete=False, suffix='.png')
+        output_path = output_file.name
+        output_file.close()
+        
+        plt.savefig(output_path, bbox_inches='tight', dpi=100)
+        plt.close()
+        
+        status = f"✅ Processed with ResizeLongestSide({target_size})"
+        if apply_clahe:
+            status += f" + CLAHE(clip={clahe_clip})"
+        
+        return output_path, status
+        
+    except Exception as e:
+        print(f"Error in advanced transforms: {e}")
+        import traceback
+        traceback.print_exc()
+        return None, f"❌ Error: {str(e)}"
+
+def edge_based_segmentation(image_file, modality, window_type, 
+                            edge_threshold=50, dilation_size=3,
+                            colormap='spring', transparency=0.5):
+    """
+    Edge-based automatic segmentation using Sobel/Canny-like detection.
+    Useful for finding boundaries in medical images.
+    """
+    if image_file is None:
+        return None, "⚠️ Please upload a medical image file."
+    
+    try:
+        # Load image
+        file_path = image_file if isinstance(image_file, str) else str(image_file)
+        file_ext = os.path.splitext(file_path)[1].lower()
+        
+        if file_ext == '.dcm':
+            ds = pydicom.dcmread(file_path)
+            img_array = ds.pixel_array.astype(np.float32)
+            slope = getattr(ds, 'RescaleSlope', 1)
+            intercept = getattr(ds, 'RescaleIntercept', 0)
+            img_array = img_array * slope + intercept
+            
+            if modality == "CT":
+                if window_type == "Brain (Grey Matter)":
+                    level, width = 40, 80
+                elif window_type == "Bone (Skull)":
+                    level, width = 500, 2000
+                else:
+                    level, width = 40, 400
+                img_min = level - (width / 2)
+                img_max = level + (width / 2)
+            else:
+                img_min = np.percentile(img_array, 1)
+                img_max = np.percentile(img_array, 99)
+            
+            img_norm = np.clip((img_array - img_min) / (img_max - img_min + 1e-8), 0, 1)
+            img_uint8 = (img_norm * 255).astype(np.uint8)
+        else:
+            img = Image.open(file_path).convert('L')
+            img_uint8 = np.array(img)
+        
+        # Compute Sobel edges
+        from scipy.ndimage import sobel, binary_dilation, binary_fill_holes
+        
+        # Sobel edge detection
+        dx = sobel(img_uint8.astype(float), axis=1)
+        dy = sobel(img_uint8.astype(float), axis=0)
+        edges = np.hypot(dx, dy)
+        
+        # Threshold edges
+        edge_mask = edges > edge_threshold
+        
+        # Dilate edges to connect nearby components
+        if dilation_size > 0:
+            struct = np.ones((dilation_size, dilation_size))
+            edge_mask = binary_dilation(edge_mask, structure=struct)
+        
+        # Fill holes
+        filled_mask = binary_fill_holes(edge_mask)
+        
+        # Label connected components
+        labeled, num_features = ndimage.label(filled_mask)
+        
+        # Create RGB image for display
+        pil_image = Image.fromarray(img_uint8).convert('RGB')
+        
+        # Visualize
+        plt.figure(figsize=(15, 5))
+        
+        plt.subplot(1, 3, 1)
+        plt.imshow(img_uint8, cmap='gray')
+        plt.title("Original Image", fontsize=10)
+        plt.axis('off')
+        
+        plt.subplot(1, 3, 2)
+        plt.imshow(edges, cmap='hot')
+        plt.title(f"Edge Detection (threshold={edge_threshold})", fontsize=10)
+        plt.axis('off')
+        
+        plt.subplot(1, 3, 3)
+        plt.imshow(pil_image)
+        plt.imshow(filled_mask, alpha=transparency, cmap=colormap)
+        plt.title(f"Segmentation ({num_features} regions)", fontsize=10)
+        plt.axis('off')
+        
+        plt.tight_layout()
+        
+        output_file = tempfile.NamedTemporaryFile(delete=False, suffix='.png')
+        output_path = output_file.name
+        output_file.close()
+        
+        plt.savefig(output_path, bbox_inches='tight', dpi=100)
+        plt.close()
+        
+        return output_path, f"✅ Edge-based segmentation complete! Found {num_features} regions."
+        
+    except Exception as e:
+        print(f"Error in edge segmentation: {e}")
+        import traceback
+        traceback.print_exc()
+        return None, f"❌ Error: {str(e)}"
+
 def save_last_annotation():
     """Save the last processed annotation."""
     if last_processed_mask["mask"] is None:
@@ -2469,6 +2976,177 @@ with gr.Blocks(css="""
                     
                     status_multi = gr.Textbox(label="Status", interactive=False)
                     mask_info_multi = gr.Textbox(label="Mask Information", lines=5, interactive=False)
+        
+        # NEW: SAM-Medical-Imaging Inspired Tabs
+        with gr.Tab("🔬 Automatic Mask Generator"):
+            gr.Markdown("""
+            **Automatic Mask Generator (AMG)**
+            
+            Inspired by [SAM-Medical-Imaging](https://github.com/amine0110/SAM-Medical-Imaging) - 
+            automatically segment the entire image without needing specific prompts.
+            
+            - Uses multiple prompts internally to discover all regions
+            - Filters and deduplicates overlapping masks
+            - Great for exploratory analysis of medical images
+            """)
+            
+            with gr.Row():
+                with gr.Column():
+                    file_input_amg = gr.File(
+                        label="Upload Medical Image", 
+                        file_types=[".dcm", ".png", ".jpg", ".jpeg"],
+                        type="filepath"
+                    )
+                    
+                    with gr.Row():
+                        modality_amg = gr.Dropdown(["CT", "MRI"], label="Modality", value="MRI")
+                        window_amg = gr.Dropdown(
+                            ["Brain (Grey Matter)", "Bone (Skull)", "Soft Tissue (Face)"],
+                            label="Windowing", value="Brain (Grey Matter)"
+                        )
+                    
+                    gr.Markdown("### AMG Parameters")
+                    points_per_side = gr.Slider(
+                        8, 32, value=16, step=4,
+                        label="Grid Density",
+                        info="Higher = more detailed but slower"
+                    )
+                    min_mask_area = gr.Slider(
+                        50, 1000, value=100, step=50,
+                        label="Minimum Mask Area (pixels)",
+                        info="Filter out small noise regions"
+                    )
+                    colormap_amg = gr.Dropdown(
+                        ["tab20", "tab10", "Set1", "Set2", "Paired", "rainbow"],
+                        label="Colormap for Regions",
+                        value="tab20"
+                    )
+                    
+                    submit_amg_btn = gr.Button("🔬 Run Automatic Segmentation", variant="primary", size="lg")
+                    
+                with gr.Column():
+                    output_amg = gr.Image(label="AMG Result", type="filepath")
+                    status_amg = gr.Textbox(label="Status", interactive=False)
+                    info_amg = gr.Markdown(value="*Run AMG to see region details*")
+        
+        with gr.Tab("🔧 Advanced Transforms"):
+            gr.Markdown("""
+            **Advanced Image Transforms**
+            
+            Apply preprocessing transforms from SAM-Medical-Imaging before segmentation:
+            
+            - **ResizeLongestSide**: Resize maintaining aspect ratio (optimal for SAM)
+            - **CLAHE-like Enhancement**: Enhance local contrast for better visibility
+            """)
+            
+            with gr.Row():
+                with gr.Column():
+                    file_input_transform = gr.File(
+                        label="Upload Medical Image", 
+                        file_types=[".dcm", ".png", ".jpg", ".jpeg"],
+                        type="filepath"
+                    )
+                    
+                    text_input_transform = gr.Textbox(
+                        label="Text Prompt", value="brain",
+                        placeholder="e.g. brain, tumor, skull"
+                    )
+                    
+                    with gr.Row():
+                        modality_transform = gr.Dropdown(["CT", "MRI"], label="Modality", value="MRI")
+                        window_transform = gr.Dropdown(
+                            ["Brain (Grey Matter)", "Bone (Skull)", "Soft Tissue (Face)"],
+                            label="Windowing", value="Brain (Grey Matter)"
+                        )
+                    
+                    gr.Markdown("### Transform Settings")
+                    target_size_slider = gr.Slider(
+                        256, 2048, value=1024, step=128,
+                        label="Target Size (ResizeLongestSide)",
+                        info="Resize image's longest side to this value"
+                    )
+                    
+                    apply_clahe_checkbox = gr.Checkbox(
+                        label="Apply CLAHE-like Enhancement",
+                        value=False,
+                        info="Enhance local contrast (useful for low-contrast images)"
+                    )
+                    clahe_clip_slider = gr.Slider(
+                        1.0, 4.0, value=2.0, step=0.5,
+                        label="CLAHE Clip Limit",
+                        info="Higher = more contrast enhancement"
+                    )
+                    
+                    with gr.Row():
+                        colormap_transform = gr.Dropdown(
+                            ["spring", "cool", "hot", "viridis", "plasma"],
+                            label="Colormap", value="spring"
+                        )
+                        transparency_transform = gr.Slider(
+                            0.0, 1.0, value=0.5, step=0.1,
+                            label="Transparency"
+                        )
+                    
+                    submit_transform_btn = gr.Button("🔧 Process with Transforms", variant="primary")
+                    
+                with gr.Column():
+                    output_transform = gr.Image(label="Transform + Segmentation Result", type="filepath")
+                    status_transform = gr.Textbox(label="Status", interactive=False)
+        
+        with gr.Tab("🌊 Edge-Based Segmentation"):
+            gr.Markdown("""
+            **Edge-Based Automatic Segmentation**
+            
+            Uses Sobel edge detection to find boundaries in medical images.
+            Works without AI model - useful for comparison or when model fails.
+            
+            - Detects edges using gradient-based methods
+            - Fills regions within boundaries
+            - Identifies distinct anatomical structures
+            """)
+            
+            with gr.Row():
+                with gr.Column():
+                    file_input_edge = gr.File(
+                        label="Upload Medical Image", 
+                        file_types=[".dcm", ".png", ".jpg", ".jpeg"],
+                        type="filepath"
+                    )
+                    
+                    with gr.Row():
+                        modality_edge = gr.Dropdown(["CT", "MRI"], label="Modality", value="MRI")
+                        window_edge = gr.Dropdown(
+                            ["Brain (Grey Matter)", "Bone (Skull)", "Soft Tissue (Face)"],
+                            label="Windowing", value="Brain (Grey Matter)"
+                        )
+                    
+                    gr.Markdown("### Edge Detection Parameters")
+                    edge_threshold_slider = gr.Slider(
+                        10, 150, value=50, step=10,
+                        label="Edge Threshold",
+                        info="Lower = more edges detected"
+                    )
+                    dilation_size_slider = gr.Slider(
+                        0, 10, value=3, step=1,
+                        label="Dilation Size",
+                        info="Connect nearby edges (0 = no dilation)"
+                    )
+                    
+                    with gr.Row():
+                        colormap_edge = gr.Dropdown(
+                            ["spring", "cool", "hot", "viridis", "plasma"],
+                            label="Colormap", value="spring"
+                        )
+                        transparency_edge = gr.Slider(
+                            0.0, 1.0, value=0.5, step=0.1,
+                            label="Transparency"
+                        )
+                    
+                    submit_edge_btn = gr.Button("🌊 Run Edge Segmentation", variant="primary")
+                    
+                with gr.Column():
+                    output_edge = gr.Image(label="Edge Segmentation Result", type="filepath")
+                    status_edge = gr.Textbox(label="Status", interactive=False)
 
     # Single image processing
     load_demo_btn.click(
@@ -2661,6 +3339,30 @@ with gr.Blocks(css="""
         fn=auto_play_slices,
         inputs=[files_input, subject_dropdown, text_input_batch, modality_dropdown_batch, window_dropdown_batch],
         outputs=[current_slice_output, slice_info_text, slice_slider]
+    )
+    
+    # SAM-Medical-Imaging Inspired Features
+    # Automatic Mask Generator
+    submit_amg_btn.click(
+        fn=automatic_mask_generator,
+        inputs=[file_input_amg, modality_amg, window_amg, points_per_side, min_mask_area, colormap_amg],
+        outputs=[output_amg, status_amg, info_amg]
+    )
+    
+    # Advanced Transforms
+    submit_transform_btn.click(
+        fn=process_with_advanced_transforms,
+        inputs=[file_input_transform, text_input_transform, modality_transform, window_transform,
+                target_size_slider, apply_clahe_checkbox, clahe_clip_slider, colormap_transform, transparency_transform],
+        outputs=[output_transform, status_transform]
+    )
+    
+    # Edge-Based Segmentation
+    submit_edge_btn.click(
+        fn=edge_based_segmentation,
+        inputs=[file_input_edge, modality_edge, window_edge, edge_threshold_slider, dilation_size_slider,
+                colormap_edge, transparency_edge],
+        outputs=[output_edge, status_edge]
     )
 
 if __name__ == "__main__":

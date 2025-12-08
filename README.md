@@ -121,6 +121,18 @@ This app uses the SAM 3 model from Facebook/Meta. You need:
 | 🎯 Point/Box Prompts | Interactive region selection |
 | 📊 ROI Statistics & Export | Statistics + NIFTI/annotation export |
 | 🎭 Multi-Mask Output | Multiple mask candidates |
+| 🔬 Automatic Mask Generator | AMG - segment entire image without prompts |
+| 🔧 Advanced Transforms | ResizeLongestSide + CLAHE enhancement |
+| 🌊 Edge-Based Segmentation | Sobel edge detection (no AI required) |
+
+## SAM-Medical-Imaging Utilities
+
+Inspired by [amine0110/SAM-Medical-Imaging](https://github.com/amine0110/SAM-Medical-Imaging), we've integrated several utilities:
+
+- **Automatic Mask Generator (AMG)**: Automatically segment all regions in an image using multiple prompts
+- **ResizeLongestSide Transform**: Optimal image resizing that maintains aspect ratio
+- **CLAHE-like Enhancement**: Contrast enhancement for low-visibility images
+- **Edge-Based Segmentation**: Classical computer vision approach using Sobel gradients
 
 ## License
 
