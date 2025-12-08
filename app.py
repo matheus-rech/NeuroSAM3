@@ -120,10 +120,12 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
         device = "cuda" if torch.cuda.is_available() else "cpu"
         
         # Move model to device and set appropriate dtype
+        # Note: .to() is an in-place operation that modifies the global model object
+        # This is safe because @spaces.GPU ensures sequential execution
         if device == "cuda":
-            model_on_device = model.to(device).to(torch.float16)
+            model.to(device).to(torch.float16)
         else:
-            model_on_device = model.to(device)
+            model.to(device)
         
         # Prepare inputs - matching official implementation
         inputs = processor(images=pil_image, text=prompt_text.strip(), return_tensors="pt").to(device)
@@ -131,10 +133,10 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
         # Convert float32 inputs to model dtype (float16 for GPU) - matching official implementation
         for key in inputs:
             if isinstance(inputs[key], torch.Tensor) and inputs[key].dtype == torch.float32:
-                inputs[key] = inputs[key].to(model_on_device.dtype)
+                inputs[key] = inputs[key].to(model.dtype)
         
         with torch.no_grad():
-            outputs = model_on_device(**inputs)
+            outputs = model(**inputs)
         
         # Post-process using processor method - matching official implementation
         results = processor.post_process_instance_segmentation(
@@ -156,8 +158,8 @@ def run_sam3_inference(pil_image, prompt_text, threshold=0.5, mask_threshold=0.5
         # Make sure to move model back to CPU even on error
         try:
             model.to("cpu")
-        except:
-            pass
+        except (RuntimeError, AttributeError) as cleanup_error:
+            print(f"⚠️ Could not move model back to CPU: {cleanup_error}")
         return None
 
 # Create Sample DICOM File for Demo
