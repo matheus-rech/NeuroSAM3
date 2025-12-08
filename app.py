@@ -521,6 +521,48 @@ def group_images_by_subject(image_files):
     
     return subject_groups
 
+def detect_subjects(image_files):
+    """Detect and return subject groups from uploaded files."""
+    if not image_files:
+        return gr.Dropdown(choices=[], value=None), "No files uploaded"
+    
+    subject_groups = group_images_by_subject(image_files)
+    
+    if not subject_groups:
+        return gr.Dropdown(choices=[], value=None), "No subjects detected"
+    
+    choices = []
+    status_msg = f"✅ Detected {len(subject_groups)} subject(s):\n\n"
+    
+    for subject_id, info in sorted(subject_groups.items()):
+        num_files = len(info['files'])
+        confidence = info['confidence']
+        sources = ', '.join(info['sources'])
+        
+        # Add confidence indicator
+        if confidence == 'high':
+            confidence_icon = "✅"
+            confidence_text = "HIGH (DICOM metadata - very reliable)"
+        elif confidence == 'medium':
+            confidence_icon = "⚠️"
+            confidence_text = "MEDIUM (folder/filename pattern - likely same patient)"
+        else:
+            confidence_icon = "⚠️⚠️"
+            confidence_text = "LOW (filename-based - verify manually)"
+        
+        choices.append(f"{subject_id} ({num_files} slices)")
+        status_msg += f"{confidence_icon} **{subject_id}**: {num_files} slices\n"
+        status_msg += f"   Confidence: {confidence_text}\n"
+        status_msg += f"   Source: {sources}\n\n"
+    
+    # Add warning for low confidence
+    low_confidence_count = sum(1 for info in subject_groups.values() if info['confidence'] == 'low')
+    if low_confidence_count > 0:
+        status_msg += f"⚠️ **Warning**: {low_confidence_count} subject(s) detected with LOW confidence.\n"
+        status_msg += "Please verify these are actually the same patient before proceeding.\n"
+    
+    return gr.Dropdown(choices=choices, value=choices[0] if choices else None), status_msg
+
 def process_slices_for_viewer(image_files, selected_subject, prompt_text, modality, window_type):
     """Process all slices for selected subject and cache results for interactive viewing."""
     if model is None or processor is None:
